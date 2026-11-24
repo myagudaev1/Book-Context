@@ -1,7 +1,7 @@
 """Pydantic models for every data structure that crosses a module boundary.
 
-Phase 1 covers ingest, profile, sentence numbering and chunking. Segment,
-storyline and trailer models are added in later phases.
+Phases 1 and 2: ingest, profile, sentence numbering, chunking and segment
+extraction. Storyline and trailer models are added in later phases.
 """
 
 from typing import Literal
@@ -151,6 +151,113 @@ class CarryOver(BaseModel):
     paragraph_count: int = 0  # how many paragraphs the context covers (2 to 3 when they fit)
     tokens: int = 0
     open_segment_summary: str | None = None  # filled in Phase 2 during extraction
+
+
+Emotion = Literal[
+    "joy", "trust", "fear", "surprise", "sadness", "disgust",
+    "anger", "anticipation", "suspense", "curiosity", "inspiration", "amusement",
+]  # fmt: skip
+NarrativeMode = Literal["scene", "summary", "description", "reflection"]
+SegmentKind = Literal[
+    "scene", "flashback", "flash_forward", "dream", "letter", "story_within_story",
+    "anecdote", "lesson", "argument", "example",
+]  # fmt: skip
+TimeFrame = Literal["present", "past", "future", "imagined"]
+CharacterType = Literal["character", "real_person", "author", "narrator", "persona", "group", "animal"]
+Presence = Literal["on_scene", "mentioned", "remote"]
+CharacterRole = Literal["main", "supporting"]
+
+MAX_SEGMENT_DEPTH = 3
+
+
+class SegmentCharacter(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    aliases_seen: list[str] = []
+    type: CharacterType = "character"
+    presence: Presence
+    role: CharacterRole = "supporting"
+    emotion: Emotion | None = None
+
+
+class EmotionalLevel(BaseModel):
+    intensity: int = Field(ge=1, le=10)
+    valence: int = Field(ge=-5, le=5)
+    dominant_emotion: Emotion
+
+
+class ReaderFeeling(BaseModel):
+    primary: Emotion
+    secondary: Emotion | None = None
+    why: str = Field(max_length=300)
+
+
+class ExtractedSegment(BaseModel):
+    """One segment as returned by the extraction model, before validation."""
+
+    local_id: str
+    start: str
+    end: str
+    parent_local_id: str | None = None
+    continues_previous: bool = False
+    narrative_mode: NarrativeMode
+    kind: SegmentKind
+    time_frame: TimeFrame = "present"
+    location: str | None = Field(default=None, max_length=120)
+    title: str = Field(max_length=120)
+    summary: str = Field(max_length=400)
+    characters: list[SegmentCharacter] = []
+    emotional_level: EmotionalLevel
+    reader_feeling: ReaderFeeling
+    evidence_quote: str = Field(max_length=200)
+    storyline_hint: str = Field(default="", max_length=120)
+    confidence: float = Field(ge=0, le=1)
+
+
+class ChunkExtraction(BaseModel):
+    """The whole reply for one chunk."""
+
+    segments: list[ExtractedSegment]
+
+
+class Segment(BaseModel):
+    """A validated segment with a book-wide ID (`c07-03`). Characters still
+    carry local names; the merge phase maps them to global character IDs."""
+
+    id: str
+    chunk_id: str
+    start: str
+    end: str
+    position_start: float = Field(ge=0, le=1)  # word offset in the book, 0 to 1
+    position_end: float = Field(ge=0, le=1)
+    parent_id: str | None = None
+    narrative_mode: NarrativeMode
+    kind: SegmentKind
+    time_frame: TimeFrame
+    location: str | None = None
+    title: str
+    summary: str
+    characters: list[SegmentCharacter] = []
+    emotional_level: EmotionalLevel
+    reader_feeling: ReaderFeeling
+    evidence_quote: str
+    storyline_hint: str = ""
+    confidence: float = Field(ge=0, le=1)
+    quote_found: bool = True
+    continues_previous: bool = False  # still unjoined: the previous chunk failed or did not match
+    joined_from: list[str] = []  # chunk-crossing pieces merged into this segment
+
+
+class BookExtraction(BaseModel):
+    """Output of extract + validate + join for the whole book."""
+
+    segments: list[Segment]
+    failed_chunks: list[str] = []
+    dropped_segments: int = 0  # returned by the model but rejected by validation
+    quote_match_rate: float = 1.0
+
+    @property
+    def nested_count(self) -> int:
+        return sum(1 for segment in self.segments if segment.parent_id)
 
 
 class Chunk(BaseModel):

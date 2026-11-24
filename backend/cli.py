@@ -1,22 +1,40 @@
 """Command line entry points.
 
     python -m backend.cli ingest <file> [--no-llm]
+    python -m backend.cli extract <file>
+    python -m backend.cli review <file>
 
-Runs ingest -> profile -> sentence numbering -> chunking on one book and prints
-the stats. `--no-llm` skips the two LLM stages (matter check and profile) for
-offline debugging. Never prints book text.
+`ingest` runs ingest -> profile -> sentence numbering -> chunking and prints the
+stats; `--no-llm` skips the two LLM stages (matter check and profile) for
+offline debugging. `extract` continues through segment extraction and
+validation, prints segment stats and writes backend/cache/<id>_segments.json
+(plus <id>_sentences.json for highlighting). `review` writes
+reports/<book>_segments_review.md with sample segments and their full original
+text — the review file is the one deliberate exception to the no-book-text rule
+and is git-ignored. Terminal output never contains book text.
 """
 
 import argparse
 import asyncio
+import json
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
+from backend.config import ROOT
 from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
+from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.pipeline.sentences import number_sentences
-from backend.schemas import IngestResult, Profile
+from backend.pipeline.sentences import number_sentences, sentence_key
+from backend.pipeline.validate import validate_and_join
+from backend.schemas import BookExtraction, IngestResult, Profile, Segment
+
+CACHE_DIR = ROOT / "backend" / "cache"
+REPORTS_DIR = ROOT / "reports"
+REVIEW_TOTAL = 15
+REVIEW_NESTED = 5
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,23 +43,179 @@ def main(argv: list[str] | None = None) -> int:
     ingest = commands.add_parser("ingest", help="ingest one book and print its stats")
     ingest.add_argument("file", type=Path)
     ingest.add_argument("--no-llm", action="store_true", help="skip the matter check and profile calls")
+    extract = commands.add_parser("extract", help="ingest, then extract and validate segments")
+    extract.add_argument("file", type=Path)
+    review = commands.add_parser("review", help="write a human review file of sample segments")
+    review.add_argument("file", type=Path)
     args = parser.parse_args(argv)
     try:
-        asyncio.run(_ingest(args.file, use_llm=not args.no_llm))
+        if args.command == "ingest":
+            asyncio.run(_ingest(args.file, use_llm=not args.no_llm))
+        elif args.command == "extract":
+            asyncio.run(_extract(args.file))
+        else:
+            asyncio.run(_review(args.file))
     except IngestError as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
     return 0
 
 
-async def _ingest(path: Path, use_llm: bool) -> None:
+async def _prepare(path: Path, use_llm: bool):
     result = await ingest_file(path, use_llm=use_llm)
     profile = await detect_profile(result.title, result.sections) if use_llm else None
     language = profile.language if profile else (result.language_hint or "en")
     has_chapters = result.detection_method != "none"
     book = number_sentences(result.sections, language=language, chapters=has_chapters)
     chunks = make_chunks(book)
+    return result, profile, book, chunks
+
+
+async def _ingest(path: Path, use_llm: bool) -> None:
+    result, profile, book, chunks = await _prepare(path, use_llm)
     _report(result, profile, book.sentence_count, len(book.chapters), len(chunks))
+
+
+async def _extract(path: Path) -> tuple[dict, dict]:
+    """Run Phase 1 + 2, print stats, write the cache files. Returns their contents."""
+    result, profile, book, chunks = await _prepare(path, use_llm=True)
+    _report(result, profile, book.sentence_count, len(book.chapters), len(chunks))
+
+    def progress(done: int, total: int) -> None:
+        print(f"\rextracting:   {done}/{total} chunks", end="", flush=True)
+
+    extractions = await extract_chunks(book, chunks, profile.profile, result.title, progress)
+    print()
+    extraction = validate_and_join(book, chunks, extractions)
+    _report_extraction(extraction)
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    segments_data = {
+        "title": result.title,
+        "profile": profile.profile,
+        **json.loads(extraction.model_dump_json()),
+    }
+    sentences_data = {
+        sid: info.model_dump() for sid, info in book.lookup().items()
+    }
+    (CACHE_DIR / f"{result.sha256}_segments.json").write_text(
+        json.dumps(segments_data, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    (CACHE_DIR / f"{result.sha256}_sentences.json").write_text(
+        json.dumps(sentences_data, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"cached:       backend/cache/{result.sha256[:12]}…_segments.json")
+    return segments_data, sentences_data
+
+
+async def _review(path: Path) -> None:
+    """Write reports/<book>_segments_review.md from the cache (extracting if needed)."""
+    from backend.ingest import _sha256  # reuse the hashing helper
+
+    sha = _sha256(path)
+    seg_path = CACHE_DIR / f"{sha}_segments.json"
+    sen_path = CACHE_DIR / f"{sha}_sentences.json"
+    if seg_path.exists() and sen_path.exists():
+        segments_data = json.loads(seg_path.read_text(encoding="utf-8"))
+        sentences_data = json.loads(sen_path.read_text(encoding="utf-8"))
+    else:
+        segments_data, sentences_data = await _extract(path)
+
+    segments = [Segment.model_validate(s) for s in segments_data["segments"]]
+    picked = _pick_for_review(segments)
+    slug = re.sub(r"[^a-z0-9]+", "_", segments_data["title"].lower()).strip("_")[:40]
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    out = REPORTS_DIR / f"{slug}_segments_review.md"
+    out.write_text(
+        _review_markdown(segments_data, segments, picked, sentences_data), encoding="utf-8"
+    )
+    print(f"review:       {out.relative_to(ROOT)}   ({len(picked)} segments)")
+
+
+def _pick_for_review(segments: list[Segment]) -> list[Segment]:
+    """Up to REVIEW_NESTED nested segments, the rest top-level, spread across the book."""
+    nested = [s for s in segments if s.parent_id][:REVIEW_NESTED]
+    top = [s for s in segments if not s.parent_id]
+    want = max(0, REVIEW_TOTAL - len(nested))
+    if len(top) <= want:
+        spread = top
+    else:
+        step = (len(top) - 1) / (want - 1) if want > 1 else 0
+        spread = [top[round(i * step)] for i in range(want)]
+    picked = {s.id: s for s in [*spread, *nested]}
+    return sorted(picked.values(), key=lambda s: sentence_key(s.start))
+
+
+def _review_markdown(
+    data: dict, segments: list[Segment], picked: list[Segment], sentences: dict
+) -> str:
+    by_id = {s.id: s for s in segments}
+    ordered_ids = list(sentences)
+    position = {sid: i for i, sid in enumerate(ordered_ids)}
+    lines = [
+        f"# Segment review: {data['title']}",
+        "",
+        f"Profile: {data['profile']}. {len(segments)} segments, "
+        f"{sum(1 for s in segments if s.parent_id)} nested, "
+        f"quote match rate {data['quote_match_rate']:.0%}, "
+        f"failed chunks: {', '.join(data['failed_chunks']) or 'none'}.",
+        "",
+        f"Showing {len(picked)} segments spread across the book. The original text below "
+        "is for this local review only.",
+    ]
+    for segment in picked:
+        parent = by_id.get(segment.parent_id) if segment.parent_id else None
+        characters = ", ".join(
+            f"{c.name} ({c.presence}" + (f", {c.emotion}" if c.emotion else "") + ")"
+            for c in segment.characters
+        ) or "none"
+        text = " ".join(
+            sentences[sid]["text"]
+            for sid in ordered_ids[position[segment.start] : position[segment.end] + 1]
+        )
+        feeling = segment.reader_feeling
+        lines += [
+            "",
+            f"## {segment.id}: {segment.title}",
+            "",
+            f"- **Range**: {segment.start} – {segment.end}"
+            + (f" (joined from {', '.join(segment.joined_from)})" if segment.joined_from else ""),
+            f"- **Kind / mode / time**: {segment.kind} / {segment.narrative_mode} / {segment.time_frame}",
+            f"- **Parent**: {parent.id + ' — ' + parent.title if parent else 'none'}",
+            f"- **Location**: {segment.location or '—'}",
+            f"- **Characters**: {characters}",
+            f"- **Emotional level**: intensity {segment.emotional_level.intensity}, "
+            f"valence {segment.emotional_level.valence:+d}, {segment.emotional_level.dominant_emotion}",
+            f"- **Reader feeling**: {feeling.primary}"
+            + (f" / {feeling.secondary}" if feeling.secondary else "")
+            + f" — {feeling.why}",
+            f"- **Evidence quote** ({'found' if segment.quote_found else 'NOT FOUND'}): "
+            f"“{segment.evidence_quote}”",
+            f"- **Summary**: {segment.summary}",
+            "",
+            "> " + text,
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def _report_extraction(extraction: BookExtraction) -> None:
+    segments = extraction.segments
+    print(f"segments:     {len(segments)}   nested: {extraction.nested_count}"
+          f"   joined across chunks: {sum(len(s.joined_from) for s in segments)}")
+    print(f"validation:   dropped {extraction.dropped_segments}, failed chunks: "
+          f"{', '.join(extraction.failed_chunks) or 'none'}, quote match rate: "
+          f"{extraction.quote_match_rate:.0%}")
+    if segments:
+        kinds = Counter(s.kind for s in segments)
+        modes = Counter(s.narrative_mode for s in segments)
+        intensity = sum(s.emotional_level.intensity for s in segments) / len(segments)
+        print(f"kinds:        {_hist(kinds)}")
+        print(f"modes:        {_hist(modes)}")
+        print(f"intensity:    avg {intensity:.1f}")
+
+
+def _hist(counter: Counter) -> str:
+    return ", ".join(f"{name} {count}" for name, count in counter.most_common())
 
 
 def _report(

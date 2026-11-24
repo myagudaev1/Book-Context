@@ -4,6 +4,10 @@
 # Generated at runtime
 backend/cache/
 logs/
+reports/
+
+# Test books (user-provided, often copyrighted)
+books/
 
 # Python
 .venv/

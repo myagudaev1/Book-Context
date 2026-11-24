@@ -34,6 +34,16 @@ def test_render_prompt_uses_the_per_prompt_version(tmp_path, monkeypatch):
     assert messages[1] == {"role": "user", "content": "Hello World, braces {stay} intact."}
 
 
+def test_extract_prompt_has_a_block_per_profile():
+    from backend.config import prompt_blocks
+    from backend.schemas import ProfileName
+    from typing import get_args
+
+    blocks = prompt_blocks("extract")
+    assert set(blocks) == set(get_args(ProfileName))
+    assert all("Intensity anchors" in block for block in blocks.values())
+
+
 def test_every_configured_prompt_version_has_a_file():
     for name, version in load_config().prompt_versions.items():
         path = config.PROMPTS_DIR / f"{name}_{version}.md"
