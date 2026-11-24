@@ -22,6 +22,19 @@ MAX_CHECKED_SHARE = 1 / 3  # a section holding more of the book than this is nev
 BACK_ZONE = 0.6  # "Notes" or "Index" only count as matter in the back of the book
 IMPLIED_TITLE_WORDS = 8
 
+def clean_title(title: str) -> str:
+    """Tidy title metadata for display; words and letter case are kept.
+    "Frankenstein_Lost Souls_A Novel" (a colon some tools save as "_")
+    becomes "Frankenstein: Lost Souls: A Novel"; "Startup( Based on x)"
+    becomes "Startup (Based on x)"; "A--B" becomes "A — B"."""
+    title = " ".join(title.split())
+    title = re.sub(r"(?<=\w)\s*_+\s*(?=\w)", ": ", title).replace("_", " ")
+    title = re.sub(r"\s*--+\s*", " — ", title)
+    title = re.sub(r"\s*\(\s*", " (", title)
+    title = re.sub(r"\s+\)", ")", title)
+    return " ".join(title.split()).strip(" :") or title
+
+
 _PG_START = re.compile(r"^\W*start of (?:the|this) project gutenberg|^\W*end\W*the small print", re.I)
 _PG_END = re.compile(r"^\W*end of (?:the |this )?project gutenberg", re.I)
 

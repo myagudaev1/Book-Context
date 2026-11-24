@@ -1,10 +1,17 @@
 // All server state: the cached-book list, the current book, its analysis job.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, errorMessage } from "../api";
+import { api, ApiError, errorMessage } from "../api";
 import type { Book, BookListItem, JobStatus, ProfileName } from "../types";
 
 export type Phase = "idle" | "loading" | "running" | "ready" | "error";
+
+const MAX_POLL_FAILURES = 5;
+
+/** Network failures and 5xx answers are worth retrying; 4xx answers are not. */
+function isTransient(err: unknown): boolean {
+  return err instanceof ApiError && (err.code === "network" || err.status >= 500);
+}
 
 function idFromHash(): string | null {
   const match = /book=([0-9a-f]{64})/.exec(window.location.hash);
@@ -47,8 +54,20 @@ export function useBook() {
       setPhase("loading");
       window.history.replaceState(null, "", `#book=${id}`);
       try {
+        let failures = 0;
         for (;;) {
-          const status = await api.status(id);
+          let status: JobStatus;
+          try {
+            status = await api.status(id);
+            failures = 0;
+          } catch (err) {
+            // A long analysis must survive a brief network or server hiccup:
+            // keep polling unless it fails several times in a row.
+            if (!isTransient(err) || ++failures >= MAX_POLL_FAILURES) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            if (!alive()) return;
+            continue;
+          }
           if (!alive()) return;
           if (status.stage === "done") break;
           if (status.stage === "error") {

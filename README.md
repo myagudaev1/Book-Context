@@ -4,6 +4,25 @@ Upload a TXT or DRM-free EPUB book; get its contexts (segments and storylines),
 the emotional level, characters and reader feeling of each context, and a
 30-second trailer script. The full spec is in `CLAUDE.md`.
 
+## Quick start (one command)
+
+Requirements: Python 3.11+, Node 20+ and an Anthropic API key.
+
+```bash
+cp .env.example .env     # first time only; then set ANTHROPIC_API_KEY in .env
+./start.sh
+```
+
+`start.sh` starts the backend (port 8000) and the frontend (port 5173) and
+prints the URL to open: **http://localhost:5173**. On the first run it also
+creates `.venv` and installs the Python and Node packages. Server output goes
+to `logs/backend.log` and `logs/frontend.log`. Press Ctrl-C to stop both.
+
+Metrics for every analysed book: `.venv/bin/python -m backend.cli stats`
+writes `reports/metrics.md` (re-run it after new uploads).
+
+The sections below describe running each part by hand.
+
 ## Running the backend
 
 Requirements: Python 3.11+ and an Anthropic API key.
@@ -62,6 +81,7 @@ curl -s "localhost:8000/books/76e0…/text?from=P0004.S2&to=P0006.S2"
 ```bash
 .venv/bin/python -m backend.cli run books/a_scandal_in_bohemia.txt   # full pipeline, prints a summary
 .venv/bin/python -m backend.cli revalidate                           # re-check cached books, no model calls
+.venv/bin/python -m backend.cli stats                                # reports/metrics.md for all cached books
 .venv/bin/python -m pytest                                           # all model calls are mocked
 ```
 

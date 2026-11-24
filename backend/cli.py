@@ -5,6 +5,7 @@
     python -m backend.cli review <file>
     python -m backend.cli run <file>
     python -m backend.cli revalidate
+    python -m backend.cli stats
 
 `ingest` runs ingest -> profile -> sentence numbering -> chunking and prints the
 stats; `--no-llm` skips the two LLM stages (matter check and profile) for
@@ -19,7 +20,9 @@ script. `revalidate` brings every cached book.json of the current prompt
 versions up to the current deterministic rules (no model calls): frames are
 titled after their merged teller, a TXT title taken from the file name is
 title-cased (the source is found in books/ by hash), then validate_book runs.
-Changed files are rewritten; pass or fail is reported per book. Terminal output never contains book text.
+Changed files are rewritten; pass or fail is reported per book. `stats` writes
+reports/metrics.md for every cached book of the current prompt versions.
+Terminal output never contains book text.
 """
 
 import argparse
@@ -33,11 +36,13 @@ from pathlib import Path
 
 from backend.config import ROOT
 from backend.llm import LLMError
+from backend.metrics import load_books, metrics_markdown
 from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
 from backend.config import prompts_hash
+from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
     BookValidationError,
@@ -73,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser("run", help="run the full pipeline and print the results")
     run.add_argument("file", type=Path)
     commands.add_parser("revalidate", help="re-check every cached book.json, no model calls")
+    commands.add_parser("stats", help="write reports/metrics.md for every cached book")
     args = parser.parse_args(argv)
     try:
         if args.command == "ingest":
@@ -83,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
             asyncio.run(_review(args.file))
         elif args.command == "revalidate":
             return _revalidate()
+        elif args.command == "stats":
+            return _stats()
         else:
             asyncio.run(_run(args.file))
     except (IngestError, PipelineError, LLMError) as err:
@@ -301,9 +309,20 @@ def _revalidate() -> int:
     return 1 if failed else 0
 
 
+def _stats() -> int:
+    books = load_books(CACHE_DIR)
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    out = REPORTS_DIR / "metrics.md"
+    out.write_text(metrics_markdown(books), encoding="utf-8")
+    print(f"metrics:      {out.relative_to(ROOT)}   ({len(books)} book(s))")
+    return 0
+
+
 def upgrade_cached(book: Book, source: Path | None) -> Book:
     """Apply the deterministic fixes made after a book was cached."""
     book = book.model_copy(update={"segments": name_frames(book.segments, book.characters)})
+    if clean_title(book.meta.title) != book.meta.title:
+        book = book.model_copy(update={"meta": book.meta.model_copy(update={"title": clean_title(book.meta.title)})})
     if source is not None and source.suffix.lower() == ".txt":
         if book.meta.title == filename_words(source.stem):  # the title came from the file name
             meta = book.meta.model_copy(update={"title": title_from_filename(source.stem)})

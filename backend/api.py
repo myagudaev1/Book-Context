@@ -13,9 +13,11 @@ Every error is JSON: {"error": {"code": "...", "message": "..."}}.
 
 import asyncio
 import hashlib
+import importlib
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -49,7 +51,17 @@ STAGE_SPAN = {
 }
 
 log = logging.getLogger("backend.api")
-app = FastAPI(title="Book Context Analyzer")
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    # LiteLLM takes seconds to import; doing it lazily inside the first job
+    # would freeze the event loop (and the status polls) for that long.
+    await asyncio.to_thread(importlib.import_module, "litellm")
+    yield
+
+
+app = FastAPI(title="Book Context Analyzer", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"]
 )

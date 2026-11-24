@@ -100,3 +100,15 @@ def test_remove_matter_keeps_sections_when_llm_fails(monkeypatch):
     assert len(kept) == 4
     assert removed == []
     assert status == "failed"
+
+
+def test_clean_title_tidies_metadata_punctuation():
+    from backend.ingest.cleanup import clean_title
+
+    assert clean_title("Frankenstein_Lost Souls_A Novel") == "Frankenstein: Lost Souls: A Novel"
+    assert (
+        clean_title("Summary of BAD BLOOD--Secrets and Lies( Based on a book)")
+        == "Summary of BAD BLOOD — Secrets and Lies (Based on a book)"
+    )
+    assert clean_title("  Rich Dad  Poor Dad ") == "Rich Dad Poor Dad"
+    assert clean_title("Frankenstein; or, The modern Prometheus") == "Frankenstein; or, The modern Prometheus"

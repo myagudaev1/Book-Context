@@ -7,7 +7,7 @@ from statistics import median
 from charset_normalizer import from_bytes
 
 from backend.ingest import UnsupportedFileError
-from backend.ingest.cleanup import strip_gutenberg
+from backend.ingest.cleanup import clean_title, strip_gutenberg
 from backend.schemas import RawBook, RawParagraph
 
 _LANGUAGES = {
@@ -46,7 +46,7 @@ def read_txt(path: Path) -> RawBook:
     meta = _gutenberg_meta(text)
     raw = strip_gutenberg(
         RawBook(
-            title=meta.get("title") or title_from_filename(path.stem),
+            title=clean_title(meta["title"]) if meta.get("title") else title_from_filename(path.stem),
             author=meta.get("author"),
             language_hint=_LANGUAGES.get(meta.get("language", "").lower()),
             source_format="txt",

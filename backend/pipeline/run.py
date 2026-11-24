@@ -10,6 +10,7 @@ to it. A cached result for the same file hash and prompt versions is returned
 without any work.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -157,19 +158,21 @@ async def _run(
         )
         meta_title = result.title
         with stage("extracting", "Splitting the book into contexts"):
-            book = number_sentences(
+            # CPU-bound steps run in a thread so the API keeps answering status polls.
+            book = await asyncio.to_thread(
+                number_sentences,
                 result.sections,
                 language=detected.language,
                 chapters=result.detection_method != "none",
             )
-            chunks = make_chunks(book)
+            chunks = await asyncio.to_thread(make_chunks, book)
 
             def progress(done: int, total: int) -> None:
                 report("extracting", done / total, f"extracting {done}/{total}")
 
             extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
-            extraction = validate_and_join(
-                book, chunks, extractions, frames=profile.profile != "expository"
+            extraction = await asyncio.to_thread(
+                validate_and_join, book, chunks, extractions, frames=profile.profile != "expository"
             )
         if not extraction.segments:
             raise PipelineError("No contexts could be extracted from this book.")

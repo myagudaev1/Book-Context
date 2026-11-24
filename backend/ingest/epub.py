@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup, CData, NavigableString, Tag
 from ebooklib import epub
 
 from backend.ingest import DRMError, UnsupportedFileError
-from backend.ingest.cleanup import strip_gutenberg
+from backend.ingest.cleanup import clean_title, strip_gutenberg
 from backend.schemas import RawBook, RawParagraph, TocEntry
 
 SCENE_BREAK = "* * *"  # what an <hr> becomes
@@ -81,7 +81,7 @@ def read_epub(path: Path) -> RawBook:
 
     return strip_gutenberg(
         RawBook(
-            title=_metadata(book, "title") or path.stem,
+            title=clean_title(_metadata(book, "title") or path.stem),
             author=_metadata(book, "creator"),
             language_hint=(_metadata(book, "language") or "").lower().split("-")[0] or None,
             source_format="epub",
