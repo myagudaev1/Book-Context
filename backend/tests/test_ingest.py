@@ -43,3 +43,28 @@ def test_unsupported_extension(tmp_path):
 def test_missing_file(tmp_path):
     with pytest.raises(UnsupportedFileError):
         asyncio.run(ingest_file(tmp_path / "missing.txt", use_llm=False))
+
+
+# ---------- title from the file name (Phase 3 fix) ----------
+
+from backend.ingest.txt import read_txt, title_from_filename  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "stem, title",
+    [
+        ("a_scandal_in_bohemia", "A Scandal in Bohemia"),
+        ("The yellow wallpaper", "The Yellow Wallpaper"),
+        ("of mice and men", "Of Mice and Men"),
+        ("what dreams are made of", "What Dreams Are Made Of"),
+        ("NASA and McGee", "NASA and McGee"),
+    ],
+)
+def test_title_from_filename_is_title_cased(stem, title):
+    assert title_from_filename(stem) == title
+
+
+def test_txt_without_metadata_takes_a_title_cased_filename(tmp_path):
+    path = tmp_path / "the_tell-tale heart.txt"
+    path.write_text("It was a cold night.\n\nThe heart beat on.", encoding="utf-8")
+    assert read_txt(path).title == "The Tell-tale Heart"

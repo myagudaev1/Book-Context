@@ -192,7 +192,8 @@ def test_run_folds_frames_whose_narrators_merge_into_one_character(pipeline, mon
     monkeypatch.setattr(llm, "call", call)
     book = asyncio.run(run_module.run_book(pipeline))
     frames = [s for s in book.segments if s.synthetic]
-    assert [(f.narrator, f.narrative_level) for f in frames] == [("Victor", 1), ("the dæmon", 2)]
+    assert [(f.narrator, f.narrative_level) for f in frames] == [("Victor", 1), ("the creature", 2)]
+    assert frames[1].title == "The creature's tale"  # the merged name, not "the dæmon"
     creature = next(c.id for c in book.characters if c.name == "the creature")
     tale = [s for s in book.segments if s.parent_id == frames[1].id]
     assert len(tale) == 4 and all(s.narrative_level == 2 for s in tale)

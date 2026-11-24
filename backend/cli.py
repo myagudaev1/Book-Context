@@ -15,9 +15,11 @@ reports/<book>_segments_review.md with sample segments and their full original
 text — the review file is the one deliberate exception to the no-book-text rule
 and is git-ignored. `run` runs the full pipeline (or loads the cached
 book.json) and prints stats, storylines, top characters and the trailer
-script. `revalidate` passes every cached book.json of the current prompt
-versions through validate_book (no model calls), rewrites the repaired files
-and reports pass or fail per book. Terminal output never contains book text.
+script. `revalidate` brings every cached book.json of the current prompt
+versions up to the current deterministic rules (no model calls): frames are
+titled after their merged teller, a TXT title taken from the file name is
+title-cased (the source is found in books/ by hash), then validate_book runs.
+Changed files are rewritten; pass or fail is reported per book. Terminal output never contains book text.
 """
 
 import argparse
@@ -36,7 +38,16 @@ from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
 from backend.config import prompts_hash
-from backend.pipeline.run import BookValidationError, PipelineError, run_book, validate_book, write_atomic
+from backend.ingest.txt import filename_words, title_from_filename
+from backend.pipeline.run import (
+    BookValidationError,
+    PipelineError,
+    file_sha256,
+    name_frames,
+    run_book,
+    validate_book,
+    write_atomic,
+)
 from backend.pipeline.trailer import voiceover_words
 from backend.pipeline.sentences import number_sentences, sentence_key
 from backend.pipeline.validate import validate_and_join
@@ -44,6 +55,7 @@ from backend.schemas import Book, BookExtraction, IngestResult, Profile, Segment
 
 CACHE_DIR = ROOT / "backend" / "cache"
 REPORTS_DIR = ROOT / "reports"
+BOOKS_DIR = ROOT / "books"
 REVIEW_TOTAL = 15
 REVIEW_NESTED = 5
 
@@ -266,10 +278,12 @@ def _revalidate() -> int:
     """Run validate_book over the cached books; returns 1 if any fails."""
     failed = 0
     paths = sorted(CACHE_DIR.glob(f"*_{prompts_hash()}.json"))
+    sources = {file_sha256(p): p for p in BOOKS_DIR.iterdir() if p.is_file()} if BOOKS_DIR.exists() else {}
     if not paths:
         print("No cached books for the current prompt versions.")
     for path in paths:
         book = Book.model_validate_json(path.read_text(encoding="utf-8"))
+        book = upgrade_cached(book, sources.get(path.stem.split("_")[0]))
         sentences_file = path.with_name(path.stem + "_sentences.json")
         order = list(json.loads(sentences_file.read_text(encoding="utf-8"))) if sentences_file.exists() else None
         try:
@@ -285,6 +299,16 @@ def _revalidate() -> int:
         for fix in fixes:
             print(f"        {fix}")
     return 1 if failed else 0
+
+
+def upgrade_cached(book: Book, source: Path | None) -> Book:
+    """Apply the deterministic fixes made after a book was cached."""
+    book = book.model_copy(update={"segments": name_frames(book.segments, book.characters)})
+    if source is not None and source.suffix.lower() == ".txt":
+        if book.meta.title == filename_words(source.stem):  # the title came from the file name
+            meta = book.meta.model_copy(update={"title": title_from_filename(source.stem)})
+            book = book.model_copy(update={"meta": meta})
+    return book
 
 
 async def _run(path: Path) -> None:

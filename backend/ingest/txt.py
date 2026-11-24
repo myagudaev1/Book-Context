@@ -16,6 +16,28 @@ _LANGUAGES = {
 }  # fmt: skip
 _CREDITS = ("produced by", "e-text prepared by", "etext prepared by", "transcribed by", "[illustration")
 _FILLER = {"by", "a", "an", "the", "and", "novel", "story", "of", "or"}
+# Lower-case in a title unless first or last ("A Scandal in Bohemia").
+_SMALL_WORDS = {
+    "a", "an", "the", "and", "but", "or", "nor", "for", "so", "yet",
+    "at", "by", "in", "of", "on", "to", "up", "as", "from", "with", "into", "over",
+}  # fmt: skip
+
+
+def filename_words(stem: str) -> str:
+    """The file name as plain words: underscores to spaces, runs of spaces squeezed."""
+    return " ".join(stem.replace("_", " ").split())
+
+
+def title_from_filename(stem: str) -> str:
+    """Title case for a title taken from the file name: "a_scandal_in_bohemia"
+    becomes "A Scandal in Bohemia". Only first letters change, so names like
+    "McGee" or "NASA" survive."""
+    words = filename_words(stem).split()
+    out = []
+    for n, word in enumerate(words):
+        small = word.lower() in _SMALL_WORDS and 0 < n < len(words) - 1
+        out.append(word.lower() if small else word[:1].upper() + word[1:])
+    return " ".join(out)
 
 
 def read_txt(path: Path) -> RawBook:
@@ -24,7 +46,7 @@ def read_txt(path: Path) -> RawBook:
     meta = _gutenberg_meta(text)
     raw = strip_gutenberg(
         RawBook(
-            title=meta.get("title") or " ".join(path.stem.replace("_", " ").split()),
+            title=meta.get("title") or title_from_filename(path.stem),
             author=meta.get("author"),
             language_hint=_LANGUAGES.get(meta.get("language", "").lower()),
             source_format="txt",

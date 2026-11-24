@@ -39,6 +39,7 @@ from backend.schemas import (
     BookSegment,
     BookStats,
     BookVersions,
+    Character,
     Emotion,
     ProfileName,
     Storyline,
@@ -160,10 +161,13 @@ async def _run(path: Path, sha: str, report: Progress, profile_override: Profile
                 resolved, lambda frame: local_map.get(normalize(frame.narrator))
             )
             refs = apply_merge(resolved, local_map)
-            segments = [
-                BookSegment(**segment.model_dump(exclude={"characters"}), characters=chars)
-                for segment, chars in zip(resolved, refs)
-            ]
+            segments = name_frames(
+                [
+                    BookSegment(**segment.model_dump(exclude={"characters"}), characters=chars)
+                    for segment, chars in zip(resolved, refs)
+                ],
+                characters,
+            )
         with stage("storylines", "Finding storylines"):
             storylines, assigned = await assign_storylines(
                 segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
@@ -227,6 +231,28 @@ async def _run(path: Path, sha: str, report: Progress, profile_override: Profile
     )
     report("done", 1.0, "Done")
     return output
+
+
+def name_frames(segments: list[BookSegment], characters: list[Character]) -> list[BookSegment]:
+    """Title synthetic frames after the merged character who tells them, not
+    the label one chunk used: "The creature's tale", not "the dæmon's tale".
+    A frame's only character ref is its teller. Idempotent."""
+    name_of = {c.id: c.name for c in characters}
+    out = []
+    for s in segments:
+        teller = name_of.get(s.characters[0].id) if s.synthetic and s.characters else None
+        if teller:
+            what = "letter" if s.kind == "letter" else "tale"
+            title = f"{teller}'s {what}"
+            s = s.model_copy(
+                update={
+                    "title": title[:1].upper() + title[1:],
+                    "narrator": teller,
+                    "summary": f"A continuous stretch of the book narrated by {teller}.",
+                }
+            )
+        out.append(s)
+    return out
 
 
 class BookValidationError(PipelineError):
