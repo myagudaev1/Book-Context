@@ -346,18 +346,23 @@ MAX_FRAME_LEVEL = 2
 
 def build_frames(segments: list[Segment]) -> list[Segment]:
     """Group consecutive top-level segments told by the same teller at
-    narrative_level >= 1 under one synthetic frame segment (kind
-    story_within_story), so a story told across many chunks comes out as one
-    nested frame: Walton's letters contain Victor's tale contain the creature's.
+    narrative_level >= 1 under one synthetic frame segment, so a story told
+    across many chunks comes out as one nested frame: Walton's letters contain
+    Victor's tale contain the creature's.
+
+    A frame opened by a letter has kind `letter` and holds only the letter: it
+    closes at the first non-letter segment and never absorbs what follows.
+    Every other frame has kind `story_within_story`.
 
     The extractor labels one teller inconsistently across parallel chunks
     ("Victor", "Frankenstein", "Victor Frankenstein", "Narrator"), and
     sometimes flips the level, so the grouping leans on code-side repairs:
     narrator names are alias-clustered book-wide by shared name tokens, a
-    generic "Narrator" continues whatever frame is open, a level-0 segment
-    whose narrator matches an open frame is absorbed into it, and a new teller
-    starting while a frame is open nests inside that frame. A level-0 segment
-    by an unrelated narrator closes every open frame."""
+    generic "Narrator" continues the innermost open story frame (never a
+    letter frame), a level-0 segment whose narrator matches an open frame is
+    absorbed into it, and a new teller starting while a frame is open nests
+    inside that frame. A level-0 segment by an unrelated narrator closes every
+    open frame. Frames left with a single child are collapsed at the end."""
     cluster = _narrator_clusters(segments)
     out: list[Segment | dict] = []
     stack: list[dict] = []  # open frames, outermost first
@@ -376,12 +381,17 @@ def build_frames(segments: list[Segment]) -> list[Segment]:
         if segment.parent_id is not None:
             out.append(segment)
             continue
+        if segment.kind != "letter":
+            while stack and stack[-1]["kind"] == "letter":
+                stack.pop()  # the letter has ended
         name = _normalize(segment.narrator)
         if _is_generic(segment.narrator):
-            # An unnamed teller continues whatever is being told right now.
-            if stack:
-                attach(stack[-1], segment)
+            story = next((f for f in reversed(stack) if f["kind"] == "story_within_story"), None)
+            if story is not None:  # an unnamed teller continues the story being told
+                del stack[stack.index(story) + 1 :]
+                attach(story, segment)
             else:
+                stack.clear()
                 out.append(segment)
             continue
         home = next((f for f in reversed(stack) if cluster.get(name) == f["cluster"]), None)
@@ -402,6 +412,7 @@ def build_frames(segments: list[Segment]) -> list[Segment]:
             "id": f"f{count:02d}",
             "cluster": cluster.get(name),
             "display": segment.narrator,
+            "kind": "letter" if segment.kind == "letter" else "story_within_story",
             "level": level,
             "parent_id": stack[-1]["id"] if stack else None,
             "children": [],
@@ -409,7 +420,40 @@ def build_frames(segments: list[Segment]) -> list[Segment]:
         out.append(frame)
         stack.append(frame)
         attach(frame, segment)
-    return [_frame_segment(item) if isinstance(item, dict) else item for item in out]
+    built = [_frame_segment(item) if isinstance(item, dict) else item for item in out]
+    return _collapse_single_child_frames(built)
+
+
+def _collapse_single_child_frames(segments: list[Segment]) -> list[Segment]:
+    """Drop synthetic frames with exactly one direct child (a segment or a
+    sub-frame); the child takes the frame's place. Remaining frames are
+    renumbered f01, f02, ... in reading order."""
+    while True:
+        frames = {s.id: s for s in segments if s.synthetic}
+        direct: dict[str, list[str]] = {fid: [] for fid in frames}
+        for s in segments:
+            if s.parent_id in direct:
+                direct[s.parent_id].append(s.id)
+        single = {fid: frames[fid].parent_id for fid, kids in direct.items() if len(kids) == 1}
+        if not single:
+            break
+        segments = [
+            s.model_copy(update={"parent_id": single[s.parent_id]}) if s.parent_id in single else s
+            for s in segments
+            if s.id not in single
+        ]
+    renumber = {
+        s.id: f"f{n:02d}" for n, s in enumerate((s for s in segments if s.synthetic), start=1)
+    }
+    return [
+        s.model_copy(
+            update={
+                "id": renumber.get(s.id, s.id),
+                "parent_id": renumber.get(s.parent_id, s.parent_id),
+            }
+        )
+        for s in segments
+    ]
 
 
 def _is_generic(narrator: str) -> bool:
@@ -459,13 +503,13 @@ def _frame_segment(frame: dict) -> Segment:
         position_end=children[-1].position_end,
         parent_id=frame["parent_id"],
         narrative_mode="scene",
-        kind="story_within_story",
+        kind=frame["kind"],
         time_frame="past",
         narrator=frame["display"],
         narrative_level=frame["level"],
         synthetic=True,
         location=None,
-        title=f"{frame['display']}'s tale",
+        title=f"{frame['display']}'s " + ("letter" if frame["kind"] == "letter" else "tale"),
         summary=f"A continuous stretch of the book narrated by {frame['display']}.",
         characters=[
             SegmentCharacter(name=frame["display"], type="narrator", presence="on_scene", role="main")

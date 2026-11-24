@@ -178,7 +178,9 @@ def _review_markdown(
     frames = [s for s in segments if s.synthetic]
     if frames:
         lines += ["", "## Frame tree", ""]
-        level0 = [s for s in segments if not s.parent_id and not s.synthetic]
+        level0 = [
+            s for s in segments if not s.parent_id and not s.synthetic and s.narrative_level == 0
+        ]
         tellers = ", ".join(dict.fromkeys(s.narrator for s in level0)) or "—"
         lines.append(
             f"- Level 0 ({tellers}): {sum(words(s) for s in level0):,} words "

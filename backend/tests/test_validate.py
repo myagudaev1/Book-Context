@@ -253,9 +253,10 @@ def test_merge_reparents_the_absorbed_siblings_children():
 def test_frames_group_consecutive_told_story_segments():
     kept, _ = validate(
         seg("w1", 1, 2, narrator="Walton", characters=on_scene("Walton")),
-        seg("v1", 3, 4, narrator="Victor", narrative_level=1, characters=on_scene("Victor")),
-        seg("v2", 5, 6, narrator="Victor", narrative_level=1, characters=on_scene("Elizabeth")),
-        seg("m1", 7, 8, narrator="the creature", narrative_level=2, characters=on_scene("the creature")),
+        seg("v1", 3, 3, narrator="Victor", narrative_level=1, characters=on_scene("Victor")),
+        seg("v2", 4, 5, narrator="Victor", narrative_level=1, characters=on_scene("Elizabeth")),
+        seg("m1", 6, 7, narrator="the creature", narrative_level=2, characters=on_scene("the creature")),
+        seg("m2", 8, 8, narrator="the creature", narrative_level=2, characters=on_scene("Felix")),
         seg("v3", 9, 10, narrator="Victor", narrative_level=1, characters=on_scene("Henry")),
         seg("w2", 11, 12, narrator="Walton", characters=on_scene("Margaret")),
     )
@@ -301,21 +302,99 @@ def test_frames_survive_narrator_label_drift():
 
 def test_level_zero_closes_open_frames():
     kept, _ = validate(
-        seg("v1", 1, 4, narrator="Victor", narrative_level=1, characters=on_scene("A")),
-        seg("w", 5, 8, narrator="Walton", characters=on_scene("B")),
-        seg("v2", 9, 12, narrator="Victor", narrative_level=1, characters=on_scene("C")),
+        seg("v1", 1, 2, narrator="Victor", narrative_level=1, characters=on_scene("A")),
+        seg("v2", 3, 4, narrator="Victor", narrative_level=1, characters=on_scene("B")),
+        seg("w", 5, 8, narrator="Walton", characters=on_scene("C")),
+        seg("v3", 9, 10, narrator="Victor", narrative_level=1, characters=on_scene("D")),
+        seg("v4", 11, 12, narrator="Victor", narrative_level=1, characters=on_scene("E")),
     )
     frames = [s for s in build_frames(kept) if s.synthetic]
     assert len(frames) == 2  # the level-0 interruption splits the tale in two
 
 
+def test_letter_frame_closes_at_the_end_of_the_letter():
+    """A letter frame holds only the letter: the closing scene after it, even
+    when labelled "Narrator" at level 1, is not absorbed."""
+    kept, _ = validate(
+        seg("s", 1, 4, narrator="Watson", characters=on_scene("Watson", "Holmes")),
+        seg("l1", 5, 6, kind="letter", narrator="Irene Adler", narrative_level=1,
+            characters=on_scene("Irene Adler")),
+        seg("l2", 7, 8, kind="letter", narrator="Irene Adler", narrative_level=1,
+            characters=on_scene("Irene Adler", "Godfrey")),
+        seg("e1", 9, 10, narrator="Narrator", narrative_level=1, characters=on_scene("Holmes", "King")),
+        seg("e2", 11, 12, narrator="Narrator", narrative_level=1, characters=on_scene("Watson")),
+    )
+    framed = build_frames(kept)
+    frames = [s for s in framed if s.synthetic]
+    assert len(frames) == 1
+    letter = frames[0]
+    assert letter.kind == "letter" and letter.title == "Irene Adler's letter"
+    assert (letter.start, letter.end) == ("P0005.S1", "P0008.S1")
+    by_title = {s.title: s for s in framed}
+    assert by_title["Segment l2"].parent_id == letter.id
+    assert by_title["Segment e1"].parent_id is None  # the ending is not absorbed
+    assert by_title["Segment e2"].parent_id is None
+
+
+def test_generic_narrator_continues_a_story_frame_beneath_a_closed_letter():
+    kept, _ = validate(
+        seg("v1", 1, 2, narrator="Victor", narrative_level=1, characters=on_scene("Victor")),
+        seg("l1", 3, 4, kind="letter", narrator="Elizabeth", narrative_level=2,
+            characters=on_scene("Elizabeth")),
+        seg("l2", 5, 6, kind="letter", narrator="Elizabeth", narrative_level=2,
+            characters=on_scene("Elizabeth")),
+        seg("n", 7, 8, narrator="Narrator", narrative_level=1, characters=on_scene("Victor")),
+        seg("w", 9, 12, narrator="Walton", characters=on_scene("Walton")),
+    )
+    framed = build_frames(kept)
+    story, letter = [s for s in framed if s.synthetic]
+    assert story.kind == "story_within_story" and letter.kind == "letter"
+    assert letter.parent_id == story.id
+    by_title = {s.title: s for s in framed}
+    assert by_title["Segment n"].parent_id == story.id  # back in Victor's tale, not the letter
+
+
+def test_single_child_frames_are_collapsed():
+    kept, _ = validate(
+        seg("s1", 1, 4, narrator="Watson", characters=on_scene("Watson")),
+        seg("h", 5, 8, kind="story_within_story", narrator="Holmes", narrative_level=1,
+            characters=on_scene("Holmes")),
+        seg("s2", 9, 12, narrator="Watson", characters=on_scene("Watson")),
+    )
+    framed = build_frames(kept)
+    assert not any(s.synthetic for s in framed)
+    told = next(s for s in framed if s.title == "Segment h")
+    assert told.parent_id is None and told.narrative_level == 1 and told.narrator == "Holmes"
+
+
+def test_collapsing_reparents_to_the_grandparent_and_renumbers():
+    """A level-2 frame with one child collapses; its child joins the outer frame,
+    and the surviving frames are renumbered without gaps."""
+    kept, _ = validate(
+        seg("x1", 1, 2, narrator="Xena", narrative_level=1, characters=on_scene("Xena")),
+        seg("x2", 3, 4, narrator="Xena", narrative_level=1, characters=on_scene("Xena")),
+        seg("w", 5, 6, narrator="Walton", characters=on_scene("Walton")),
+        seg("v1", 7, 8, narrator="Victor", narrative_level=1, characters=on_scene("Victor")),
+        seg("m", 9, 10, narrator="the creature", narrative_level=2, characters=on_scene("Felix")),
+        seg("v2", 11, 12, narrator="Victor", narrative_level=1, characters=on_scene("Victor")),
+    )
+    framed = build_frames(kept)
+    frames = [s for s in framed if s.synthetic]
+    assert [f.id for f in frames] == ["f01", "f02"]
+    victor = frames[1]
+    by_title = {s.title: s for s in framed}
+    assert by_title["Segment m"].parent_id == victor.id
+    assert {s.parent_id for s in framed if s.parent_id} <= {f.id for f in frames}
+
+
 def test_synthetic_frames_do_not_affect_the_quote_match_rate():
     book, chunks = make_two_chunk_book()
     _, extractions = two_chunk_extractions(book, chunks[:2], continues=False)
-    for chunk_id, extraction in extractions.items():
+    for n, extraction in enumerate(extractions.values()):
         for raw in extraction.segments:
             raw.narrator = "Victor"
             raw.narrative_level = 1
+            raw.location = f"place {n}"  # distinct contexts, so the safety net keeps both
     extractions.update({c.id: ChunkExtraction(segments=[]) for c in chunks[2:]})
     result = validate_and_join(book, chunks, extractions)
     assert any(s.synthetic for s in result.segments)
