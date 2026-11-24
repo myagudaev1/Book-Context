@@ -3,6 +3,7 @@
 
 # Generated at runtime
 backend/cache/
+backend/uploads/
 logs/
 reports/
 

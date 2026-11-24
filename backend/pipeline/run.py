@@ -41,6 +41,7 @@ from backend.schemas import (
     BookVersions,
     Character,
     Emotion,
+    Profile,
     ProfileName,
     Storyline,
 )
@@ -95,23 +96,39 @@ async def run_book(
     path: Path, on_progress: Progress | None = None, profile_override: ProfileName | None = None
 ) -> Book:
     """Analyse one book, or return its cached result. Raises IngestError,
-    PipelineError or llm.LLMError; progress gets an `error` stage first."""
+    PipelineError or llm.LLMError; progress gets an `error` stage first.
+
+    With `profile_override` the book is re-analysed with that profile and
+    `profile.overridden` is set. Genre, POV and language are reused from the
+    cached result when there is one, so the profile call is skipped; the new
+    result replaces the cached one."""
     report = on_progress or (lambda stage, progress, message: None)
     path = Path(path)
     sha = file_sha256(path)
-    if profile_override is None:
-        cached = load_cached(sha)
-        if cached is not None:
-            report("done", 1.0, "Loaded from cache")
-            return cached
+    cached = load_cached(sha)
+    if profile_override is None and cached is not None:
+        report("done", 1.0, "Loaded from cache")
+        return cached
+    previous = None
+    if profile_override is not None and cached is not None:
+        previous = Profile(
+            profile=profile_override, genre=cached.profile.genre[:60], pov=cached.profile.pov,
+            language=cached.meta.language, confidence=cached.profile.confidence,
+        )
     try:
-        return await _run(path, sha, report, profile_override)
+        return await _run(path, sha, report, profile_override, previous)
     except Exception as err:
         report("error", 1.0, str(err)[:300])
         raise
 
 
-async def _run(path: Path, sha: str, report: Progress, profile_override: ProfileName | None) -> Book:
+async def _run(
+    path: Path,
+    sha: str,
+    report: Progress,
+    profile_override: ProfileName | None,
+    previous: Profile | None = None,
+) -> Book:
     cfg = load_config()
     seconds: dict[str, float] = {}
 
@@ -125,14 +142,18 @@ async def _run(path: Path, sha: str, report: Progress, profile_override: Profile
     with llm.track_usage() as usage:
         with stage("ingesting", "Reading the book"):
             result = await ingest_file(path)
-        with stage("profiling", "Detecting the kind of book"):
-            detected = await detect_profile(result.title, result.sections)
+        if previous is not None:
+            report("profiling", 0.0, "Using the chosen profile")
+            detected = previous
+        else:
+            with stage("profiling", "Detecting the kind of book"):
+                detected = await detect_profile(result.title, result.sections)
         profile = BookProfile(
             profile=profile_override or detected.profile,
             genre=detected.genre,
             pov=detected.pov,
             confidence=detected.confidence,
-            overridden=profile_override is not None and profile_override != detected.profile,
+            overridden=profile_override is not None,
         )
         meta_title = result.title
         with stage("extracting", "Splitting the book into contexts"):
@@ -528,6 +549,36 @@ def _reassign(s: BookSegment, victim: str, target: str) -> BookSegment:
     if (primary, secondary) == (s.storyline_id, s.secondary_storyline_id):
         return s
     return s.model_copy(update={"storyline_id": primary, "secondary_storyline_id": secondary})
+
+
+def load_sentence_ids(sha: str) -> list[str] | None:
+    """Sentence ids in reading order from the cached sentences.json."""
+    path = sentences_path(sha)
+    if not path.exists():
+        return None
+    return list(json.loads(path.read_text(encoding="utf-8")))
+
+
+async def regenerate_trailer(sha: str) -> Book:
+    """New trailer for a cached book (one strong-model call, plus the one
+    regeneration), then validate_book so trailer.warnings and book.warnings
+    reflect the new trailer. Saves and returns the updated book."""
+    book = load_cached(sha)
+    if book is None:
+        raise PipelineError("This book is not analysed yet.")
+    with llm.track_usage() as usage:
+        trailer = await make_trailer(book.meta, book.profile, book.characters, book.storylines, book.segments)
+    stats = book.stats.model_copy(
+        update={
+            "tokens_in": book.stats.tokens_in + usage.tokens_in,
+            "tokens_out": book.stats.tokens_out + usage.tokens_out,
+            "cost_usd": round(book.stats.cost_usd + usage.cost_usd, 4),
+        }
+    )
+    book = book.model_copy(update={"trailer": trailer, "stats": stats})
+    book, _ = validate_book(book, load_sentence_ids(sha))
+    write_atomic(book_path(sha), book.model_dump_json(indent=1))
+    return book
 
 
 def write_atomic(path: Path, text: str) -> None:
