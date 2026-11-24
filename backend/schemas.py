@@ -368,7 +368,7 @@ class TrailerScript(BaseModel):
 
 class Trailer(TrailerScript):
     selected_segment_ids: list[str] = []  # chosen by code before generation
-    problems: list[str] = []  # checks still failing after the one regeneration
+    warnings: list[str] = []  # checks still failing after the one regeneration (book is kept)
 
 
 # ---------- book.json (spec section 5) ----------
@@ -429,3 +429,6 @@ class Book(BaseModel):
     trailer: Trailer
     stats: BookStats
     versions: BookVersions
+    # Every repair validate_book made and every quality check that still fails
+    # (trailer, storyline count). The book is usable; the UI shows these.
+    warnings: list[str] = []

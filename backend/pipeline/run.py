@@ -14,9 +14,10 @@ import hashlib
 import json
 import os
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, get_args
 
 from backend import llm
 from backend.config import ROOT, load_config, prompts_hash
@@ -26,10 +27,11 @@ from backend.pipeline.extract import extract_chunks
 from backend.pipeline.merge import apply_merge, merge_characters, normalize
 from backend.pipeline.profile import detect_profile
 from backend.pipeline.sentences import number_sentences
-from backend.pipeline.storylines import assign_storylines
-from backend.pipeline.trailer import make_trailer
-from backend.pipeline.validate import fold_frames, validate_and_join
+from backend.pipeline.storylines import MAX_STORYLINES, MIN_SEGMENTS, MIN_STORYLINES, assign_storylines
+from backend.pipeline.trailer import FICTION_PROFILES, SPOILER_CUTOFF, make_trailer, trailer_problems
+from backend.pipeline.validate import fold_frames, recompute_frame_bounds, validate_and_join
 from backend.schemas import (
+    MAX_SEGMENT_DEPTH,
     ArcPoint,
     Book,
     BookMeta,
@@ -37,7 +39,9 @@ from backend.schemas import (
     BookSegment,
     BookStats,
     BookVersions,
+    Emotion,
     ProfileName,
+    Storyline,
 )
 
 CACHE_DIR = ROOT / "backend" / "cache"
@@ -48,6 +52,10 @@ STORYLINE_LABELS = {
     "collection": "Stories",
     "play": "Storylines",
 }
+
+MAX_QUOTE_WORDS = 19  # evidence quotes stay under 20 words
+SMALL_BOOK_SEGMENTS = 15  # below this many real segments, fewer than 3 storylines is fine
+POSITION_EPSILON = 1e-6  # rounding slack when comparing word-offset positions
 
 Progress = Callable[[str, float, str], None]  # (stage, progress 0 to 1, message)
 
@@ -211,8 +219,9 @@ async def _run(path: Path, sha: str, report: Progress, profile_override: Profile
             models={"cheap": cfg.models.cheap, "strong": cfg.models.strong},
         ),
     )
-    _write(book_path(sha), output.model_dump_json(indent=1))
-    _write(
+    output, _ = validate_book(output, list(book.lookup()))
+    write_atomic(book_path(sha), output.model_dump_json(indent=1))
+    write_atomic(
         sentences_path(sha),
         json.dumps({sid: info.model_dump() for sid, info in book.lookup().items()}, ensure_ascii=False),
     )
@@ -220,7 +229,282 @@ async def _run(path: Path, sha: str, report: Progress, profile_override: Profile
     return output
 
 
-def _write(path: Path, text: str) -> None:
+class BookValidationError(PipelineError):
+    """book.json breaks a rule that code cannot repair without a model call."""
+
+
+def validate_book(book: Book, sentence_ids: list[str] | None = None) -> tuple[Book, list[str]]:
+    """Final gate before book.json is saved. Returns the repaired book and the
+    repairs made in this run (empty when nothing changed).
+
+    Structural errors raise BookValidationError: unknown sentence ids (when
+    `sentence_ids`, in reading order, is given), start after end, duplicate
+    ids, parent cycles, depth over 3, a real child outside its parent,
+    overlapping siblings, invalid positions, unknown emotion values.
+
+    Everything else is repaired or recorded, never fatal: frame bounds are
+    recomputed from children; scores clamped; evidence quotes cut to 19
+    words; unknown character and storyline references dropped; a segment
+    without a storyline takes its neighbour's; a storyline with fewer than 2
+    real segments merges into its nearest neighbour's; spoiler and unknown
+    trailer citations dropped. Quality checks that still fail (trailer
+    checks, a storyline count outside 3 to 12 — fewer than 3 is fine for a
+    book under 15 real segments) go to `trailer.warnings` and, with every
+    repair, to `book.warnings`."""
+    fixes: list[str] = []  # repairs made in this run
+    checks: list[str] = []  # quality checks that still fail ("check: ...")
+    errors: list[str] = []  # structural: raise
+    segments = list(book.segments)
+
+    # --- scores, emotions, quotes (model_copy skips pydantic validation) ---
+    emotions = set(get_args(Emotion))
+    for n, s in enumerate(segments):
+        level, feeling = s.emotional_level, s.reader_feeling
+        intensity = min(10, max(1, level.intensity))
+        valence = min(5, max(-5, level.valence))
+        if (intensity, valence) != (level.intensity, level.valence):
+            fixes.append(f"{s.id}: scores clamped into range")
+            s = s.model_copy(
+                update={"emotional_level": level.model_copy(update={"intensity": intensity, "valence": valence})}
+            )
+        used = [level.dominant_emotion, feeling.primary, feeling.secondary, *(c.emotion for c in s.characters)]
+        bad = sorted({e for e in used if e is not None and e not in emotions})
+        if bad:
+            errors.append(f"{s.id}: unknown emotions {bad}")
+        if not (0 <= s.position_start <= s.position_end <= 1):
+            errors.append(f"{s.id}: positions {s.position_start}..{s.position_end} invalid")
+        words = s.evidence_quote.split()
+        if len(words) > MAX_QUOTE_WORDS:
+            fixes.append(f"{s.id}: evidence quote shortened to {MAX_QUOTE_WORDS} words")
+            s = s.model_copy(update={"evidence_quote": " ".join(words[:MAX_QUOTE_WORDS])})
+        segments[n] = s
+
+    # --- sentence ids ---
+    if sentence_ids is not None:
+        order = {sid: i for i, sid in enumerate(sentence_ids)}
+        for s in segments:
+            if s.start not in order or s.end not in order:
+                errors.append(f"{s.id}: unknown sentence id {s.start} or {s.end}")
+            elif order[s.start] > order[s.end]:
+                errors.append(f"{s.id}: start {s.start} after end {s.end}")
+
+    # --- nesting: ids, depth, frames from children, children inside parents ---
+    ids = [s.id for s in segments]
+    if len(set(ids)) != len(ids):
+        errors.append("duplicate segment ids")
+    by_id = {s.id: s for s in segments}
+    for n, s in enumerate(segments):
+        if s.parent_id is not None and s.parent_id not in by_id:
+            fixes.append(f"{s.id}: unknown parent {s.parent_id} removed")
+            segments[n] = s.model_copy(update={"parent_id": None})
+    by_id = {s.id: s for s in segments}
+    for s in segments:
+        depth, walker, seen = 1, s, {s.id}
+        while walker.parent_id is not None:
+            walker = by_id[walker.parent_id]
+            depth += 1
+            if walker.id in seen:
+                errors.append(f"{s.id}: parent cycle")
+                break
+            seen.add(walker.id)
+        if depth > MAX_SEGMENT_DEPTH:
+            errors.append(f"{s.id}: nested {depth} deep (max {MAX_SEGMENT_DEPTH})")
+    if errors:
+        raise BookValidationError("; ".join(errors[:20]))
+
+    recomputed = recompute_frame_bounds(segments)
+    for old, new in zip(segments, recomputed):
+        if (old.start, old.end, old.position_start, old.position_end) != (
+            new.start, new.end, new.position_start, new.position_end
+        ):
+            fixes.append(f"{new.id}: frame bounds recomputed from its children")
+    segments = recomputed
+    by_id = {s.id: s for s in segments}
+    for s in segments:
+        parent = by_id.get(s.parent_id) if s.parent_id else None
+        if parent is not None and not (
+            parent.position_start <= s.position_start and s.position_end <= parent.position_end
+        ):
+            errors.append(f"{s.id} escapes its parent {parent.id}")
+    siblings: dict[str | None, list[BookSegment]] = {}
+    for s in segments:
+        siblings.setdefault(s.parent_id, []).append(s)
+    for group in siblings.values():  # top level (None) included
+        group.sort(key=lambda s: s.position_start)
+        for a, b in zip(group, group[1:]):
+            if b.position_start < a.position_end - POSITION_EPSILON:
+                errors.append(f"siblings {a.id} and {b.id} overlap")
+
+    # --- characters ---
+    character_ids = [c.id for c in book.characters]
+    if len(set(character_ids)) != len(character_ids):
+        errors.append("duplicate character ids")
+    known_characters = set(character_ids)
+    for n, s in enumerate(segments):
+        kept = [c for c in s.characters if c.id in known_characters]
+        if len(kept) != len(s.characters):
+            fixes.append(f"{s.id}: references to unknown characters removed")
+            segments[n] = s.model_copy(update={"characters": kept})
+
+    # --- storylines ---
+    segments, storylines = _repair_storylines(segments, book.storylines, fixes, errors)
+    real = [s for s in segments if not s.synthetic]
+    if len(storylines) < MIN_STORYLINES and len(real) >= SMALL_BOOK_SEGMENTS:
+        checks.append(f"check: only {len(storylines)} storylines (expected {MIN_STORYLINES} to {MAX_STORYLINES})")
+    if len(storylines) > MAX_STORYLINES:
+        checks.append(f"check: {len(storylines)} storylines (expected {MIN_STORYLINES} to {MAX_STORYLINES})")
+
+    # --- trailer: citations, spoiler rule, quality checks ---
+    trailer = book.trailer
+    fiction = book.profile.profile in FICTION_PROFILES
+    real_ids = {s.id: s for s in real}
+
+    def allowed(sid: str) -> bool:
+        s = real_ids.get(sid)
+        return s is not None and (not fiction or s.position_end <= SPOILER_CUTOFF)
+
+    selected = [sid for sid in trailer.selected_segment_ids if allowed(sid)]
+    if selected != trailer.selected_segment_ids:
+        fixes.append("trailer: unknown or spoiler segments dropped from the selection")
+    shots = []
+    for shot in trailer.shots:
+        if shot.source_segment_id is not None and shot.source_segment_id not in selected:
+            fixes.append(f"trailer: citation {shot.source_segment_id} removed (unknown, unselected or spoiler)")
+            shot = shot.model_copy(update={"source_segment_id": None})
+        shots.append(shot)
+    trailer_warnings = trailer_problems(
+        trailer.model_copy(update={"shots": shots}), selected, author_known=bool(book.meta.author)
+    )
+    trailer = trailer.model_copy(
+        update={"selected_segment_ids": selected, "shots": shots, "warnings": trailer_warnings}
+    )
+    checks.extend(f"check: trailer needs review: {w}" for w in trailer_warnings)
+
+    if errors:
+        raise BookValidationError("; ".join(errors[:20]))
+
+    arc = [
+        ArcPoint(
+            segment_id=s.id,
+            position=round((s.position_start + s.position_end) / 2, 6),
+            intensity=s.emotional_level.intensity,
+            valence=s.emotional_level.valence,
+        )
+        for s in sorted(real, key=lambda s: s.position_start)
+    ]
+    # Repairs persist across runs (the repaired data no longer shows them);
+    # "check:" warnings describe the current state and are recomputed.
+    earlier = [w for w in book.warnings if not w.startswith("check:")]
+    warnings = list(dict.fromkeys([*earlier, *fixes, *checks]))
+    repaired = book.model_copy(
+        update={
+            "segments": segments,
+            "storylines": storylines,
+            "arc": arc,
+            "trailer": trailer,
+            "stats": book.stats.model_copy(update={"segments": len(segments)}),
+            "warnings": warnings,
+        }
+    )
+    # Round-trip through pydantic so anything model_copy let slip is caught here.
+    return Book.model_validate(repaired.model_dump()), fixes
+
+
+def _reading_key(s: BookSegment) -> tuple[float, float]:
+    return (s.position_start, -s.position_end)
+
+
+def _repair_storylines(
+    segments: list[BookSegment], storylines: list[Storyline], fixes: list[str], errors: list[str]
+) -> tuple[list[BookSegment], list[Storyline]]:
+    """Unknown references dropped; a real segment without a storyline takes
+    its previous (else next) real neighbour's; a storyline with fewer than
+    MIN_SEGMENTS real segments merges into the storyline of its nearest
+    neighbouring segment; segment lists rebuilt; empty storylines removed."""
+    known = {st.id for st in storylines}
+    segments = list(segments)
+    for n, s in enumerate(segments):
+        primary = s.storyline_id if s.storyline_id in known else None
+        secondary = s.secondary_storyline_id
+        if secondary is not None and (secondary not in known or secondary == primary):
+            secondary = None
+        if (primary, secondary) != (s.storyline_id, s.secondary_storyline_id):
+            fixes.append(f"{s.id}: unknown storyline reference removed")
+            segments[n] = s.model_copy(update={"storyline_id": primary, "secondary_storyline_id": secondary})
+
+    real = sorted((s for s in segments if not s.synthetic), key=_reading_key)
+    assigned = [s.storyline_id for s in real if s.storyline_id]
+    if real and not assigned:
+        errors.append("no segment has a storyline")
+        return segments, storylines
+    fill: dict[str, str] = {}
+    for i, s in enumerate(real):
+        if s.storyline_id is None:
+            before = next((r.storyline_id for r in reversed(real[:i]) if r.storyline_id), None)
+            after = next((r.storyline_id for r in real[i + 1 :] if r.storyline_id), None)
+            fill[s.id] = before or after  # type: ignore[assignment]
+            fixes.append(f"{s.id}: storyline taken from the neighbouring segment")
+    segments = [s.model_copy(update={"storyline_id": fill[s.id]}) if s.id in fill else s for s in segments]
+
+    while True:
+        real = sorted((s for s in segments if not s.synthetic), key=_reading_key)
+        counts = Counter(s.storyline_id for s in real)
+        live = list(dict.fromkeys(s.storyline_id for s in segments if s.storyline_id))
+        small = [k for k in live if counts[k] < MIN_SEGMENTS]
+        if not small or len(counts) <= 1:
+            break
+        victim = min(small, key=lambda k: (counts[k], k))
+        target = _nearest_other_storyline(segments, real, victim)
+        if target is None:
+            break
+        fixes.append(
+            f"{victim}: {counts[victim]} segment(s), merged into {target} "
+            "(the storyline of its nearest neighbouring segment)"
+        )
+        segments = [_reassign(s, victim, target) for s in segments]
+
+    reading = sorted(segments, key=_reading_key)
+    kept = []
+    for st in storylines:
+        members = [s.id for s in reading if s.storyline_id == st.id]
+        if not members:
+            if st.segment_ids:
+                fixes.append(f"{st.id}: empty storyline removed")
+            continue
+        if members != st.segment_ids:
+            fixes.append(f"{st.id}: segment list rebuilt from the segments")
+        kept.append(st.model_copy(update={"segment_ids": members}))
+    return segments, kept
+
+
+def _nearest_other_storyline(
+    segments: list[BookSegment], real: list[BookSegment], victim: str
+) -> str | None:
+    """The storyline of the real segment closest (by position) to the
+    victim's first segment that belongs to another storyline; earlier wins ties."""
+    anchor = min((s for s in segments if s.storyline_id == victim), key=_reading_key)
+    best: tuple[float, int, str] | None = None
+    for s in real:
+        if s.storyline_id in (None, victim):
+            continue
+        if s.position_end <= anchor.position_start:
+            gap, side = anchor.position_start - s.position_end, 0
+        else:
+            gap, side = max(0.0, s.position_start - anchor.position_end), 1
+        if best is None or (gap, side) < best[:2]:
+            best = (gap, side, s.storyline_id)
+    return best[2] if best else None
+
+
+def _reassign(s: BookSegment, victim: str, target: str) -> BookSegment:
+    primary = target if s.storyline_id == victim else s.storyline_id
+    secondary = None if s.secondary_storyline_id in (victim, primary) else s.secondary_storyline_id
+    if (primary, secondary) == (s.storyline_id, s.secondary_storyline_id):
+        return s
+    return s.model_copy(update={"storyline_id": primary, "secondary_storyline_id": secondary})
+
+
+def write_atomic(path: Path, text: str) -> None:
     """Atomic: a half-written cache file must never look like a result."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")

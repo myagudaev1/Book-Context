@@ -4,6 +4,7 @@
     python -m backend.cli extract <file>
     python -m backend.cli review <file>
     python -m backend.cli run <file>
+    python -m backend.cli revalidate
 
 `ingest` runs ingest -> profile -> sentence numbering -> chunking and prints the
 stats; `--no-llm` skips the two LLM stages (matter check and profile) for
@@ -14,7 +15,9 @@ reports/<book>_segments_review.md with sample segments and their full original
 text — the review file is the one deliberate exception to the no-book-text rule
 and is git-ignored. `run` runs the full pipeline (or loads the cached
 book.json) and prints stats, storylines, top characters and the trailer
-script. Terminal output never contains book text.
+script. `revalidate` passes every cached book.json of the current prompt
+versions through validate_book (no model calls), rewrites the repaired files
+and reports pass or fail per book. Terminal output never contains book text.
 """
 
 import argparse
@@ -32,7 +35,8 @@ from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.pipeline.run import PipelineError, run_book
+from backend.config import prompts_hash
+from backend.pipeline.run import BookValidationError, PipelineError, run_book, validate_book, write_atomic
 from backend.pipeline.trailer import voiceover_words
 from backend.pipeline.sentences import number_sentences, sentence_key
 from backend.pipeline.validate import validate_and_join
@@ -56,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("file", type=Path)
     run = commands.add_parser("run", help="run the full pipeline and print the results")
     run.add_argument("file", type=Path)
+    commands.add_parser("revalidate", help="re-check every cached book.json, no model calls")
     args = parser.parse_args(argv)
     try:
         if args.command == "ingest":
@@ -64,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
             asyncio.run(_extract(args.file))
         elif args.command == "review":
             asyncio.run(_review(args.file))
+        elif args.command == "revalidate":
+            return _revalidate()
         else:
             asyncio.run(_run(args.file))
     except (IngestError, PipelineError, LLMError) as err:
@@ -255,6 +262,31 @@ def _review_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _revalidate() -> int:
+    """Run validate_book over the cached books; returns 1 if any fails."""
+    failed = 0
+    paths = sorted(CACHE_DIR.glob(f"*_{prompts_hash()}.json"))
+    if not paths:
+        print("No cached books for the current prompt versions.")
+    for path in paths:
+        book = Book.model_validate_json(path.read_text(encoding="utf-8"))
+        sentences_file = path.with_name(path.stem + "_sentences.json")
+        order = list(json.loads(sentences_file.read_text(encoding="utf-8"))) if sentences_file.exists() else None
+        try:
+            fixed, fixes = validate_book(book, order)
+        except BookValidationError as err:
+            failed += 1
+            print(f"FAIL  {book.meta.title}: {err}")
+            continue
+        text = fixed.model_dump_json(indent=1)
+        if text != path.read_text(encoding="utf-8"):  # repairs, or new fields to write
+            write_atomic(path, text)
+        print(f"PASS  {book.meta.title}: {len(fixes)} repair(s)")
+        for fix in fixes:
+            print(f"        {fix}")
+    return 1 if failed else 0
+
+
 async def _run(path: Path) -> None:
     last = {"line": ""}
 
@@ -309,7 +341,7 @@ def print_book(book: Book, wall_seconds: float) -> None:
         print(f"    sound:   {shot.music_sfx}")
     words = voiceover_words(trailer)
     print(f"\n  {len(trailer.shots)} shots, {words} voiceover words, "
-          f"checks: {'; '.join(trailer.problems) or 'all passed'}")
+          f"checks: {'; '.join(trailer.warnings) or 'all passed'}")
 
 
 def _report_extraction(extraction: BookExtraction) -> None:

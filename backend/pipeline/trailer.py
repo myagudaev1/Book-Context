@@ -13,9 +13,11 @@ One strong-model call writes the script from meta, profile, main characters,
 storylines and the selected segments (summary, scores, quote), never the full
 text. Code checks 6 to 10 shots, 70 to 80 voiceover words, 0 to 30 s covered
 without gaps, and that every shot's source is a selected segment; one
-regeneration with the problems listed if a check fails. Problems that remain
-are recorded on the trailer; a shot citing an unselected segment loses the
-citation so no shot can point into the spoiler zone.
+regeneration with the problems listed if a check fails. The attempt with fewer
+failing checks is kept (the regeneration on a tie) and whatever still fails is
+recorded in `trailer.warnings`: a trailer never fails the book. A shot citing
+an unselected segment loses the citation so no shot can point into the
+spoiler zone.
 """
 
 import json
@@ -242,13 +244,15 @@ async def make_trailer(
                 + "\nWrite the whole script again so it passes every check. Reply with JSON only.",
             },
         ]
-        script = await llm.call("trailer", "strong", retry, TrailerScript)
-        problems = trailer_problems(script, selected, author_known=bool(meta.author))
+        second = await llm.call("trailer", "strong", retry, TrailerScript)
+        second_problems = trailer_problems(second, selected, author_known=bool(meta.author))
+        if len(second_problems) <= len(problems):
+            script, problems = second, second_problems
     shots = [
         shot if shot.source_segment_id in (None, *selected) else shot.model_copy(update={"source_segment_id": None})
         for shot in script.shots
     ]
-    return Trailer(logline=script.logline, shots=shots, selected_segment_ids=selected, problems=problems)
+    return Trailer(logline=script.logline, shots=shots, selected_segment_ids=selected, warnings=problems)
 
 
 def book_line(meta: BookMeta) -> str:

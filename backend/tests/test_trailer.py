@@ -125,9 +125,30 @@ def test_trailer_regenerates_once_and_drops_spoiler_citations(monkeypatch):
     assert len(calls) == 2  # one regeneration, not more
     assert "c01-19" in calls[1][-1]["content"]
     assert all(s.source_segment_id is None for s in trailer.shots)  # citation removed
-    assert trailer.problems  # still recorded
+    assert trailer.warnings  # still recorded
     assert "c01-19" not in trailer.selected_segment_ids
     assert "c01-19" not in calls[0][-1]["content"].split("Segments chosen")[1]
+
+
+def test_trailer_keeps_the_attempt_with_fewer_failing_checks(monkeypatch):
+    """The regeneration is worse (also too short): the first attempt is kept,
+    and its remaining failure becomes a warning instead of an error."""
+    calls = []
+
+    async def fake_call(stage, role, messages, schema):
+        calls.append(messages)
+        selected = [line for line in messages[1]["content"].splitlines() if line.startswith('{"id"')]
+        script = good_script(selected[0].split('"')[3])
+        script.shots[0] = script.shots[0].model_copy(update={"voiceover": "short"})  # 61 words
+        if len(calls) == 2:
+            script.shots[1] = script.shots[1].model_copy(update={"timecode_start": 6})  # adds a gap
+        return script
+
+    monkeypatch.setattr(llm, "call", fake_call)
+    trailer = asyncio.run(make_trailer(META, PROFILE, CHARACTERS, STORYLINES, SEGMENTS))
+    assert len(calls) == 2
+    assert trailer.shots[1].timecode_start == 5  # the first attempt
+    assert len(trailer.warnings) == 1 and "61 words" in trailer.warnings[0]
 
 
 def test_trailer_passing_first_time_makes_one_call(monkeypatch):
@@ -141,7 +162,7 @@ def test_trailer_passing_first_time_makes_one_call(monkeypatch):
 
     monkeypatch.setattr(llm, "call", fake_call)
     trailer = asyncio.run(make_trailer(META, PROFILE, CHARACTERS, STORYLINES, SEGMENTS))
-    assert len(calls) == 1 and trailer.problems == []
+    assert len(calls) == 1 and trailer.warnings == []
     assert trailer.shots[0].source_segment_id in trailer.selected_segment_ids
 
 
@@ -182,4 +203,4 @@ def test_unknown_author_is_not_in_the_prompt_and_forces_a_retry(monkeypatch):
     book = next(line for line in calls[0][-1]["content"].splitlines() if line.startswith("Book:"))
     assert " by " not in book and "unknown" not in book
     assert len(calls) == 2 and "author" in calls[1][-1]["content"]
-    assert trailer.problems == [] and "unknown" not in trailer.shots[-1].on_screen_text.lower()
+    assert trailer.warnings == [] and "unknown" not in trailer.shots[-1].on_screen_text.lower()

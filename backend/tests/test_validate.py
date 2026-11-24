@@ -481,6 +481,34 @@ def test_fold_frames_merges_a_frame_into_its_same_teller_parent():
     assert by_title["Segment w"].parent_id is None
 
 
+def _covers_children(segments):
+    by_id = {s.id: s for s in segments}
+    for frame in (s for s in segments if s.synthetic):
+        kids = [s for s in segments if s.parent_id == frame.id]
+        assert frame.position_start == min(k.position_start for k in kids), frame.id
+        assert frame.position_end == max(k.position_end for k in kids), frame.id
+        first = min(kids, key=lambda k: k.position_start)
+        last = max(kids, key=lambda k: k.position_end)
+        assert (frame.start, frame.end) == (first.start, last.end), frame.id
+    return by_id
+
+
+def test_fold_frames_recomputes_frame_bounds_from_children():
+    """Regression (Frankenstein f02): folding the "Creature" frame into "the
+    dæmon" hands it c1 and c2, which run past d2. The frame must grow to
+    cover them, or it ends before its own children."""
+    folded = fold_frames(creature_book(), teller)
+    by_title = {s.title: s for s in folded}
+    f02 = next(s for s in folded if s.id == "f02")
+    assert f02.end == by_title["Segment c2"].end
+    assert f02.position_end == by_title["Segment c2"].position_end
+    _covers_children(folded)
+
+
+def test_build_frames_bounds_cover_nested_sub_frames():
+    _covers_children(creature_book())
+
+
 def test_fold_frames_keeps_different_tellers_apart():
     before = creature_book()
     folded = fold_frames(before, lambda frame: frame.narrator)  # every name a different person

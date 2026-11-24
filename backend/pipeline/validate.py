@@ -506,7 +506,7 @@ def _collapse_single_child_frames(segments: list[S]) -> list[S]:
     renumber = {
         s.id: f"f{n:02d}" for n, s in enumerate((s for s in segments if s.synthetic), start=1)
     }
-    return [
+    return recompute_frame_bounds([
         s.model_copy(
             update={
                 "id": renumber.get(s.id, s.id),
@@ -514,7 +514,49 @@ def _collapse_single_child_frames(segments: list[S]) -> list[S]:
             }
         )
         for s in segments
-    ]
+    ])
+
+
+def recompute_frame_bounds(segments: list[S]) -> list[S]:
+    """Set every synthetic frame's start, end, position_start and
+    position_end to the span of its children, innermost frames first. A frame
+    is only a container, so after any folding or merging that moves children
+    between frames, its stored bounds can be stale. Frames without children
+    are left as they are."""
+    by_id = {s.id: s for s in segments}
+    children: dict[str, list[str]] = {}
+    for s in segments:
+        if s.parent_id in by_id:
+            children.setdefault(s.parent_id, []).append(s.id)
+    done: set[str] = set()
+
+    def fix(frame_id: str, path: frozenset[str] = frozenset()) -> S:
+        frame = by_id[frame_id]
+        if frame_id in done or frame_id in path or not children.get(frame_id):
+            return frame
+        kids = []
+        for kid_id in children[frame_id]:
+            kid = by_id[kid_id]
+            kids.append(fix(kid_id, path | {frame_id}) if kid.synthetic else kid)
+        first = min(kids, key=lambda s: (s.position_start, s.position_end))
+        last = max(kids, key=lambda s: (s.position_end, s.position_start))
+        frame = frame.model_copy(
+            update={
+                "start": first.start,
+                "end": last.end,
+                "position_start": first.position_start,
+                "position_end": last.position_end,
+                "chunk_id": first.chunk_id,
+            }
+        )
+        by_id[frame_id] = frame
+        done.add(frame_id)
+        return frame
+
+    for s in segments:
+        if s.synthetic:
+            fix(s.id)
+    return [by_id[s.id] for s in segments]
 
 
 def _is_generic(narrator: str) -> bool:

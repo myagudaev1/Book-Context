@@ -78,7 +78,8 @@ async def fake_call(stage, role, messages, schema):
             }
         )
     if schema is TrailerScript:
-        first = re.search(r'\{"id": "([^"]+)"', user.split("Segments chosen")[1]).group(1)
+        prompt = messages[1]["content"]  # on a retry the last message lists the problems
+        first = re.search(r'\{"id": "([^"]+)"', prompt.split("Segments chosen")[1]).group(1)
         times = [0, 5, 10, 15, 20, 27, 30]
         return TrailerScript.model_validate(
             {
@@ -122,7 +123,7 @@ def test_full_run_writes_book_json_and_reports_stages(pipeline):
     assert all(s.storyline_id for s in book.segments)
     assert len(book.storylines) == 3
     assert len(book.arc) == len([s for s in book.segments if not s.synthetic])
-    assert book.trailer.problems == []
+    assert book.trailer.warnings == []
     assert set(book.stats.seconds_by_stage) == {
         "ingesting", "profiling", "extracting", "merging", "storylines", "trailer"
     }
@@ -197,3 +198,20 @@ def test_run_folds_frames_whose_narrators_merge_into_one_character(pipeline, mon
     assert len(tale) == 4 and all(s.narrative_level == 2 for s in tale)
     assert all(s.storyline_id for s in book.segments)
     assert creature
+
+
+def test_a_failing_trailer_never_fails_the_book(pipeline, monkeypatch):
+    """Both trailer attempts are too short: the book is still saved, with the
+    failure recorded in trailer.warnings and book.warnings."""
+
+    async def call(stage, role, messages, schema):
+        result = await fake_call(stage, role, messages, schema)
+        if schema is TrailerScript:
+            result.shots[0] = result.shots[0].model_copy(update={"voiceover": "short"})
+        return result
+
+    monkeypatch.setattr(llm, "call", call)
+    book = asyncio.run(run_module.run_book(pipeline))
+    assert run_module.load_cached(run_module.file_sha256(pipeline)) == book
+    assert any("words" in w for w in book.trailer.warnings)
+    assert any(w.startswith("check: trailer needs review") for w in book.warnings)
