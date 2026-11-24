@@ -1,11 +1,15 @@
+import { useEffect, useState } from "react";
 import { EMOTION_COLOR } from "../emotions";
+import type { ProfileLabels } from "../labels";
 import type { BookModel } from "../model";
 import type { Shot } from "../types";
-import { buttonClass, Card, CardHeader, EmptyState, ErrorState, Label } from "./ui";
+import { buttonClass, Card, CardHeader, CopyButton, EmptyState, ErrorState, Label } from "./ui";
 
 interface Props {
   model: BookModel;
-  selectedId: string | null;
+  labels: ProfileLabels;
+  /** Real issues ("check:" warnings), already reworded. */
+  issues: string[];
   busy: boolean;
   error: string | null;
   onRegenerate: () => void;
@@ -13,25 +17,30 @@ interface Props {
 }
 
 const seconds = (t: number) => `${Number.isInteger(t) ? t : t.toFixed(1)}s`;
+/** Some saved prompts end with a stray "}" left over from the model's JSON; drop it for display and copy. */
+const promptOf = (shot: Shot) => shot.video_prompt.trim().replace(/\s*\}+$/, "");
+const span = (shot: Shot) => `${seconds(shot.timecode_start).replace("s", "")} to ${seconds(shot.timecode_end)}`;
 
-export function Trailer({ model, selectedId, busy, error, onRegenerate, onSelect }: Props) {
+export function Trailer({ model, labels, issues, busy, error, onRegenerate, onSelect }: Props) {
   const { trailer } = model.book;
   const shots = [...trailer.shots].sort((a, b) => a.timecode_start - b.timecode_start);
-  const voiceoverWords = shots.reduce((n, s) => n + (s.voiceover.trim() ? s.voiceover.trim().split(/\s+/).length : 0), 0);
-  const colorOf = (shot: Shot) => {
-    const source = shot.source_segment_id ? model.byId.get(shot.source_segment_id) : undefined;
-    return source ? EMOTION_COLOR[source.reader_feeling.primary] : "#c9c5ba";
-  };
+  const [active, setActive] = useState<number | null>(null);
+
+  // A regenerated trailer starts on the combined view.
+  useEffect(() => setActive(null), [trailer]);
+
+  const script = shots
+    .map((s) => s.voiceover.trim())
+    .filter(Boolean)
+    .join(" ");
+  const fullPrompt = shots.map((s, i) => `Shot ${i + 1} (${span(s)}): ${promptOf(s)}`).join("\n\n");
+  const shot = active !== null ? shots[active] : undefined;
 
   return (
     <Card>
       <CardHeader
         title="30-second trailer"
-        hint={
-          shots.length > 0
-            ? `${shots.length} shots · ${voiceoverWords} words of voiceover · written from the contexts above, without spoiling the ending`
-            : undefined
-        }
+        info={`A script for a short video about the book, written from its ${labels.scenes} without giving away the ending. Click a number on the timeline to see one shot.`}
         action={
           <button type="button" className={`${buttonClass} shrink-0`} disabled={busy} onClick={onRegenerate}>
             {busy && <span className="spinner" />}
@@ -45,106 +54,193 @@ export function Trailer({ model, selectedId, busy, error, onRegenerate, onSelect
             <ErrorState title="The trailer could not be regenerated" message={`${error} The previous trailer is still shown.`} />
           </div>
         )}
-        {trailer.warnings.length > 0 && (
-          <details className="mb-4 rounded-lg border border-line bg-wash/60 px-3 py-2 text-xs text-ink2">
-            <summary className="font-medium">Trailer needs review ({trailer.warnings.length})</summary>
-            <ul className="mt-1.5 list-disc space-y-1 pl-4 leading-relaxed">
-              {trailer.warnings.map((w, i) => (
-                <li key={i}>{w}</li>
-              ))}
-            </ul>
-          </details>
-        )}
 
         {shots.length === 0 ? (
           <EmptyState title="No trailer yet">Use “Regenerate trailer” to write one.</EmptyState>
         ) : (
           <>
-            <p className="max-w-3xl font-serif text-[19px] leading-snug text-ink">{trailer.logline}</p>
+            <Timeline
+              shots={shots}
+              active={active}
+              colorOf={(s) => {
+                const source = s.source_segment_id ? model.byId.get(s.source_segment_id) : undefined;
+                return source ? EMOTION_COLOR[source.reader_feeling.primary] : null;
+              }}
+              onPick={(i) => setActive(active === i ? null : i)}
+            />
 
-            {/* 0 to 30 s strip: each shot's share of the trailer */}
-            <div className="mt-4" aria-hidden>
-              <div className="relative h-7">
-                {shots.map((shot, i) => (
-                  <span
-                    key={i}
-                    className="absolute inset-y-0 flex items-center justify-center rounded-[4px] text-[11px] font-semibold text-white"
-                    style={{
-                      left: `calc(${(shot.timecode_start / 30) * 100}% + 1px)`,
-                      width: `calc(${((shot.timecode_end - shot.timecode_start) / 30) * 100}% - 2px)`,
-                      background: "#1d1c1a",
-                    }}
-                  >
-                    {i + 1}
-                  </span>
-                ))}
+            {shot && active !== null ? (
+              <ShotCard
+                shot={shot}
+                index={active}
+                total={shots.length}
+                model={model}
+                labels={labels}
+                onStep={setActive}
+                onClose={() => setActive(null)}
+                onSelect={onSelect}
+              />
+            ) : (
+              <div className="mt-5 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6">
+                <div>
+                  <Label>The idea in one line</Label>
+                  <p className="mt-1.5 font-serif text-[18px] leading-snug text-ink">{trailer.logline}</p>
+                  <div className="mt-5">
+                    <Label>Voiceover script</Label>
+                    <p className="mt-1.5 font-serif text-[15px] leading-relaxed text-ink2">{script || "No voiceover."}</p>
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-3">
+                    <Label>Video prompt for the whole trailer</Label>
+                    <CopyButton text={fullPrompt} />
+                  </div>
+                  <pre className="mt-1.5 max-h-[260px] overflow-y-auto whitespace-pre-wrap rounded-lg bg-wash/70 px-3 py-2.5 font-sans text-xs leading-relaxed text-ink2">
+                    {fullPrompt}
+                  </pre>
+                </div>
               </div>
-              <div className="mt-1 flex justify-between text-[11px] tabular-nums text-muted">
-                <span>0s</span>
-                <span>10s</span>
-                <span>20s</span>
-                <span>30s</span>
-              </div>
-            </div>
+            )}
 
-            <ol className="mt-4 grid grid-cols-2 gap-3">
-              {shots.map((shot, i) => {
-                const source = shot.source_segment_id ? model.byId.get(shot.source_segment_id) : undefined;
-                const active = source != null && source.id === selectedId;
-                return (
-                  <li
-                    key={i}
-                    onClick={(e) => {
-                      // the whole card selects its source; the prompt toggle and the footer button handle themselves
-                      if (source && !(e.target as Element).closest("details, button")) onSelect(source.id);
-                    }}
-                    className={`flex flex-col rounded-lg border bg-card ${source ? "cursor-pointer hover:border-ink2/50" : ""} ${
-                      active ? "border-ink ring-1 ring-ink" : "border-line"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 px-3.5 pt-3">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-ink text-[11px] font-semibold text-white">{i + 1}</span>
-                      <span className="text-xs font-medium tabular-nums text-ink2">
-                        {seconds(shot.timecode_start)} – {seconds(shot.timecode_end)}
-                      </span>
-                    </div>
-                    <div className="flex-1 space-y-2.5 px-3.5 py-3">
-                      {shot.voiceover ? (
-                        <p className="font-serif text-[15px] leading-snug text-ink">“{shot.voiceover}”</p>
-                      ) : (
-                        <p className="text-[13px] italic text-muted">No voiceover</p>
-                      )}
-                      <Field name="Visual" value={shot.visual} />
-                      {shot.music_sfx && <Field name="Music and sound" value={shot.music_sfx} />}
-                      {shot.on_screen_text && <Field name="On-screen text" value={shot.on_screen_text} />}
-                      <details className="text-[13px]">
-                        <summary className="text-xs font-medium text-ink2 hover:text-ink">Video prompt</summary>
-                        <p className="mt-1 rounded-md bg-wash/70 px-2.5 py-2 text-xs leading-relaxed text-ink2">{shot.video_prompt}</p>
-                      </details>
-                    </div>
-                    {source ? (
-                      <button
-                        type="button"
-                        onClick={() => onSelect(source.id)}
-                        className="flex items-center gap-2 rounded-b-lg border-t border-line px-3.5 py-2 text-left text-xs text-ink2 hover:bg-wash hover:text-ink"
-                      >
-                        <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-[3px]" style={{ background: colorOf(shot) }} />
-                        <span className="truncate">
-                          From: <span className="font-medium text-ink">{source.title}</span>
-                        </span>
-                        <span aria-hidden className="ml-auto">→</span>
-                      </button>
-                    ) : (
-                      <p className="border-t border-line px-3.5 py-2 text-xs text-muted">Title card (no source context)</p>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
+            {issues.length > 0 && (
+              <p className="mt-4 text-xs leading-relaxed text-muted">
+                <span className="font-medium text-ink2">Note:</span> {issues.join(" ")}
+              </p>
+            )}
           </>
         )}
       </div>
     </Card>
+  );
+}
+
+function Timeline({ shots, active, colorOf, onPick }: { shots: Shot[]; active: number | null; colorOf: (s: Shot) => string | null; onPick: (i: number) => void }) {
+  return (
+    <div>
+      <div className="relative h-9" role="group" aria-label="Trailer shots">
+        {shots.map((s, i) => {
+          const on = active === i;
+          const color = colorOf(s);
+          return (
+            <button
+              key={i}
+              type="button"
+              aria-pressed={on}
+              aria-label={`Shot ${i + 1}, ${span(s)}`}
+              title={on ? "Back to the whole trailer" : `Shot ${i + 1}: ${span(s)}`}
+              onClick={() => onPick(i)}
+              className={`absolute inset-y-0 flex items-center justify-center rounded-md text-[13px] font-semibold transition-colors ${
+                on ? "z-10 bg-ink text-white ring-2 ring-ink ring-offset-2" : active === null ? "bg-ink/85 text-white hover:bg-ink" : "bg-wash text-ink2 hover:bg-line"
+              }`}
+              style={{
+                left: `calc(${(s.timecode_start / 30) * 100}% + 2px)`,
+                width: `calc(${((s.timecode_end - s.timecode_start) / 30) * 100}% - 4px)`,
+              }}
+            >
+              {i + 1}
+              {color && <span aria-hidden className="absolute bottom-1 left-1/2 h-[3px] w-4 -translate-x-1/2 rounded-full" style={{ background: color }} />}
+            </button>
+          );
+        })}
+      </div>
+      <div className="mt-1 flex justify-between text-[11px] tabular-nums text-muted">
+        <span>0s</span>
+        <span>{active === null ? "Click a number to see that shot" : "Click the number again to see the whole trailer"}</span>
+        <span>30s</span>
+      </div>
+    </div>
+  );
+}
+
+interface ShotCardProps {
+  shot: Shot;
+  index: number;
+  total: number;
+  model: BookModel;
+  labels: ProfileLabels;
+  onStep: (i: number) => void;
+  onClose: () => void;
+  onSelect: (id: string) => void;
+}
+
+function ShotCard({ shot, index, total, model, labels, onStep, onClose, onSelect }: ShotCardProps) {
+  const source = shot.source_segment_id ? model.byId.get(shot.source_segment_id) : undefined;
+  return (
+    <div className="mt-5 rounded-xl border border-line">
+      <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+        <span className="text-[13px] font-semibold text-ink">
+          Shot {index + 1} of {total}
+        </span>
+        <span className="text-xs tabular-nums text-muted">{span(shot)}</span>
+        <div className="ml-auto flex items-center gap-1">
+          <button type="button" onClick={onClose} className="mr-2 text-xs font-medium text-ink2 underline decoration-line underline-offset-2 hover:text-ink">
+            Back to the whole trailer
+          </button>
+          <StepButton label="Previous shot" disabled={index === 0} onClick={() => onStep(index - 1)}>
+            ←
+          </StepButton>
+          <StepButton label="Next shot" disabled={index === total - 1} onClick={() => onStep(index + 1)}>
+            →
+          </StepButton>
+        </div>
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6 px-4 py-4">
+        <div className="space-y-3.5">
+          <div>
+            <Label>Voiceover</Label>
+            {shot.voiceover ? (
+              <p className="mt-1 font-serif text-[17px] leading-snug text-ink">“{shot.voiceover}”</p>
+            ) : (
+              <p className="mt-1 text-[13px] italic text-muted">No voiceover in this shot</p>
+            )}
+          </div>
+          <Field name="What we see" value={shot.visual} />
+          {shot.music_sfx && <Field name="Music and sound" value={shot.music_sfx} />}
+          {shot.on_screen_text && <Field name="On-screen text" value={shot.on_screen_text} />}
+        </div>
+        <div className="min-w-0 space-y-3.5">
+          <div>
+            <div className="flex items-center justify-between gap-3">
+              <Label>Video prompt</Label>
+              <CopyButton text={promptOf(shot)} />
+            </div>
+            <p className="mt-1.5 rounded-lg bg-wash/70 px-3 py-2.5 text-xs leading-relaxed text-ink2">{promptOf(shot)}</p>
+          </div>
+          {source ? (
+            <button
+              type="button"
+              onClick={() => onSelect(source.id)}
+              className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left text-[13px] text-ink2 hover:border-ink2/50 hover:bg-wash"
+            >
+              <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-[3px]" style={{ background: EMOTION_COLOR[source.reader_feeling.primary] }} />
+              <span className="min-w-0 truncate">
+                From {labels.scene}: <span className="font-medium text-ink">{source.title}</span>
+              </span>
+              <span aria-hidden className="ml-auto">
+                →
+              </span>
+            </button>
+          ) : (
+            <p className="text-xs text-muted">Title card: not taken from a {labels.scene}.</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StepButton({ label, disabled, onClick, children }: { label: string; disabled: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex h-7 w-7 items-center justify-center rounded-md text-sm text-ink2 hover:bg-wash hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent"
+    >
+      {children}
+    </button>
   );
 }
 

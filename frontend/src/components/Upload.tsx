@@ -1,16 +1,15 @@
-import { useRef, useState } from "react";
-import { PROFILES } from "../labels";
+import { useEffect, useRef, useState } from "react";
+import { count, PROFILES } from "../labels";
 import type { BookListItem } from "../types";
-import { EmptyState, ErrorState, Skeleton } from "./ui";
+import { buttonClass, EmptyState, ErrorState, Skeleton } from "./ui";
 
 interface DropZoneProps {
   onFile: (file: File) => void;
   busy: boolean;
-  compact?: boolean;
 }
 
-/** Drop zone for a TXT or EPUB file; the compact form lives in the header. */
-export function DropZone({ onFile, busy, compact = false }: DropZoneProps) {
+/** Drop zone for a TXT or EPUB file (start screen and the "New book" modal). */
+export function DropZone({ onFile, busy }: DropZoneProps) {
   const input = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
 
@@ -32,7 +31,7 @@ export function DropZone({ onFile, busy, compact = false }: DropZoneProps) {
       }}
       className={`rounded-xl border border-dashed transition-colors ${
         over ? "border-ink bg-wash" : "border-ink2/40 bg-card"
-      } ${compact ? "" : "px-8 py-10 text-center"}`}
+      } px-8 py-10 text-center`}
     >
       <input
         ref={input}
@@ -46,31 +45,17 @@ export function DropZone({ onFile, busy, compact = false }: DropZoneProps) {
           e.target.value = "";
         }}
       />
-      {compact ? (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => input.current?.click()}
-          className="flex items-center gap-2 rounded-xl px-3 py-1.5 text-[13px] font-medium text-ink2 hover:text-ink"
-        >
-          {busy ? <span className="spinner" /> : <UploadIcon />}
-          {busy ? "Uploading…" : over ? "Drop to analyse" : "Drop a book or browse"}
-        </button>
-      ) : (
-        <>
-          <p className="font-serif text-xl text-ink">{over ? "Drop the book to analyse it" : "Drop a book here"}</p>
-          <p className="mt-1 text-sm text-muted">TXT or DRM-free EPUB. A novel takes a few minutes to analyse.</p>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => input.current?.click()}
-            className="mt-4 inline-flex items-center gap-2 rounded-lg border border-ink bg-ink px-4 py-2 text-sm font-medium text-white hover:bg-ink2 disabled:opacity-60"
-          >
-            {busy ? <span className="spinner" /> : <UploadIcon />}
-            {busy ? "Uploading…" : "Choose a file"}
-          </button>
-        </>
-      )}
+      <p className="font-serif text-xl text-ink">{over ? "Drop the book to analyse it" : "Drop a book here"}</p>
+      <p className="mt-1 text-sm text-muted">TXT or EPUB without copy protection. A novel takes a few minutes.</p>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => input.current?.click()}
+        className="mt-4 inline-flex items-center gap-2 rounded-lg border border-ink bg-ink px-4 py-2 text-sm font-medium text-white hover:bg-ink2 disabled:opacity-60"
+      >
+        {busy ? <span className="spinner" /> : <UploadIcon />}
+        {busy ? "Uploading…" : "Choose a file"}
+      </button>
     </div>
   );
 }
@@ -96,14 +81,14 @@ export function BookSelect({ books, currentId, onOpen }: Omit<PickerProps, "erro
   if (!books || books.length === 0) return null;
   return (
     <label className="flex items-center gap-2 text-[13px] text-muted">
-      <span className="sr-only">Open an analysed book</span>
+      <span className="sr-only">Switch book</span>
       <select
         value={currentId ?? ""}
         onChange={(e) => e.target.value && onOpen(e.target.value)}
         className="max-w-[220px] truncate rounded-lg border border-line bg-card px-2.5 py-1.5 text-[13px] font-medium text-ink hover:border-ink2/50"
       >
         <option value="" disabled>
-          Open an analysed book…
+          Open another book…
         </option>
         {books.map((b) => (
           <option key={b.book_id} value={b.book_id}>
@@ -152,7 +137,7 @@ export function BookShelf({ books, error, onOpen, onRetry }: Omit<PickerProps, "
           >
             <span className="block truncate font-serif text-[17px] text-ink">{b.title}</span>
             <span className="mt-0.5 block truncate text-xs text-muted">
-              {[b.author, PROFILES[b.profile].name, `${b.word_count.toLocaleString("en-US")} words`, `${b.segments} contexts`]
+              {[b.author, PROFILES[b.profile].name, count(b.segments, PROFILES[b.profile].scene, PROFILES[b.profile].scenes)]
                 .filter(Boolean)
                 .join(" · ")}
             </span>
@@ -160,5 +145,44 @@ export function BookShelf({ books, error, onOpen, onRetry }: Omit<PickerProps, "
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Header button that opens the upload drop zone in a modal. */
+export function NewBookButton({ onFile, busy }: { onFile: (file: File) => void; busy: boolean }) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (open) dialog.current?.showModal();
+    else dialog.current?.close();
+  }, [open]);
+  return (
+    <>
+      <button type="button" className={buttonClass} disabled={busy} onClick={() => setOpen(true)}>
+        {busy ? <span className="spinner" /> : <UploadIcon />}
+        {busy ? "Uploading…" : "New book"}
+      </button>
+      <dialog ref={dialog} onClose={() => setOpen(false)} className="m-auto w-[520px] rounded-xl border border-line bg-card p-0 text-ink shadow-xl">
+        {open && (
+          <div className="p-6">
+            <div className="flex items-start justify-between gap-4">
+              <h2 className="font-serif text-xl">Analyse a new book</h2>
+              <button type="button" aria-label="Close" onClick={() => setOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-md text-ink2 hover:bg-wash">
+                ✕
+              </button>
+            </div>
+            <div className="mt-4">
+              <DropZone
+                busy={busy}
+                onFile={(file) => {
+                  setOpen(false);
+                  onFile(file);
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </dialog>
+    </>
   );
 }

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api";
 import { emotionLabel, emotionTint } from "../emotions";
-import { displayName, percent, signed, words, type ProfileLabels } from "../labels";
+import { capitalize, count, displayName, listName, frameTitle, intensityWord, moodWord, shortChapter, type ProfileLabels } from "../labels";
 import { neighbours, type BookModel } from "../model";
-import type { Presence, Segment, SegmentCharacter, TextSentence } from "../types";
-import { EmotionChip, EmotionDot, EmptyState, ErrorState, Label, Skeleton } from "./ui";
+import type { Segment, SegmentCharacter, TextSentence } from "../types";
+import { EmotionChip, EmotionDot, EmptyState, ErrorState, InfoTip, Label, Skeleton } from "./ui";
 
 interface Props {
   model: BookModel;
@@ -15,6 +15,7 @@ interface Props {
 }
 
 const TEXT_STEP = 300; // sentences shown before "show more"
+const PANEL = "sticky top-4 flex h-[calc(100vh-2rem)] flex-col rounded-xl border border-line bg-card";
 
 export function ContextPanel({ model, bookId, labels, segment, onSelect }: Props) {
   const body = useRef<HTMLDivElement>(null);
@@ -24,41 +25,60 @@ export function ContextPanel({ model, bookId, labels, segment, onSelect }: Props
 
   if (!segment) {
     return (
-      <aside aria-label="Context details" className="sticky top-4 flex h-[calc(100vh-2rem)] flex-col items-center justify-center rounded-xl border border-dashed border-ink2/30 px-8 text-center">
-        <p className="font-serif text-lg text-ink2">Pick a context</p>
-        <p className="mt-1.5 text-[13px] leading-relaxed text-muted">
-          Click any block in the lanes or a dot on the arc to see its emotional level, the{" "}
-          {labels.people.toLowerCase()} in it, what the reader feels, and the original text.
-        </p>
+      <aside aria-label="About this book" className={PANEL}>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          <BookOverview model={model} labels={labels} onSelect={onSelect} />
+        </div>
       </aside>
     );
   }
 
   const { prev, next } = neighbours(model, segment);
   const index = model.ordered.indexOf(segment);
+  const parent = segment.parent_id ? model.byId.get(segment.parent_id) : undefined;
+  const chapter = model.chapterOf(segment.start);
+  const thread = segment.storyline_id ? model.storylines.get(segment.storyline_id) : undefined;
+  const Noun = capitalize(labels.scene);
+
+  const topLine = segment.synthetic
+    ? [frameTitle(segment)]
+    : [
+        `${Noun} ${index + 1} of ${model.ordered.length}`,
+        chapter ? shortChapter(chapter.title, chapter.index) : null,
+        thread ? `${capitalize(labels.thread)}: ${thread.name}` : null,
+      ].filter((x): x is string => Boolean(x));
 
   return (
-    <aside aria-label="Context details" className="sticky top-4 flex h-[calc(100vh-2rem)] flex-col rounded-xl border border-line bg-card">
-      <div className="flex items-center gap-1 border-b border-line px-3 py-2">
-        <NavButton label="Previous context (left arrow)" disabled={!prev} onClick={() => prev && onSelect(prev.id)}>
-          ←
-        </NavButton>
-        <NavButton label="Next context (right arrow)" disabled={!next} onClick={() => next && onSelect(next.id)}>
-          →
-        </NavButton>
-        <span className="ml-1.5 text-xs tabular-nums text-muted">
-          {index >= 0 ? `Context ${index + 1} of ${model.ordered.length}` : "Frame story"}
-        </span>
-        <span className="ml-auto" />
-        <NavButton label="Close (Esc)" onClick={() => onSelect(null)}>
-          ✕
-        </NavButton>
+    <aside aria-label={`${Noun} details`} className={PANEL}>
+      <div className="border-b border-line px-4 py-2.5">
+        <div className="flex items-start gap-2">
+          <p className="min-w-0 flex-1 pt-1 text-xs leading-snug text-muted">{topLine.join(" · ")}</p>
+          <div className="flex shrink-0 items-center">
+            <NavButton label={`Previous ${labels.scene} (left arrow)`} disabled={!prev} onClick={() => prev && onSelect(prev.id)}>
+              ←
+            </NavButton>
+            <NavButton label={`Next ${labels.scene} (right arrow)`} disabled={!next} onClick={() => next && onSelect(next.id)}>
+              →
+            </NavButton>
+            <NavButton label="Close and show the book overview (Esc)" onClick={() => onSelect(null)}>
+              ✕
+            </NavButton>
+          </div>
+        </div>
+        {parent && (
+          <p className="mt-1 truncate text-xs text-muted">
+            Inside:{" "}
+            <button type="button" onClick={() => onSelect(parent.id)} className="font-medium text-ink underline decoration-line underline-offset-2 hover:decoration-ink">
+              {parent.synthetic ? frameTitle(parent) : parent.title}
+            </button>
+          </p>
+        )}
       </div>
       <div ref={body} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
         {segment.synthetic ? (
           <FrameView model={model} segment={segment} labels={labels} onSelect={onSelect} />
         ) : (
-          <SegmentView model={model} bookId={bookId} segment={segment} labels={labels} onSelect={onSelect} />
+          <SceneView model={model} bookId={bookId} segment={segment} labels={labels} />
         )}
       </div>
     </aside>
@@ -80,155 +100,143 @@ function NavButton({ label, disabled, onClick, children }: { label: string; disa
   );
 }
 
-function spanText(model: BookModel, segment: Segment): string {
-  const from = percent(segment.position_start);
-  const to = percent(segment.position_end);
-  const first = model.chapterOf(segment.start);
-  const last = model.chapterOf(segment.end);
-  const where = from === to ? `${from} into the book` : `${from} to ${to} of the book`;
-  if (!first) return where;
-  const chapter = (title: string, index: number) => (/^\d+$/.test(title) ? `Chapter ${title}` : title || `Chapter ${index}`);
-  return first === last || !last
-    ? `${where} · ${chapter(first.title, first.index)}`
-    : `${where} · ${chapter(first.title, first.index)} to ${chapter(last.title, last.index)}`;
-}
-
-function Facts({ rows }: { rows: [string, React.ReactNode][] }) {
-  return (
-    <dl className="mt-3 grid grid-cols-[84px_1fr] gap-x-3 gap-y-1.5 text-[13px]">
-      {rows.map(([name, value]) => (
-        <div key={name} className="contents">
-          <dt className="text-muted">{name}</dt>
-          <dd className="min-w-0 text-ink">{value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-function ContextLink({ segment, onSelect }: { segment: Segment; onSelect: (id: string) => void }) {
+function SceneLink({ segment, detail, onSelect }: { segment: Segment; detail?: string; onSelect: (id: string) => void }) {
   return (
     <button
       type="button"
       onClick={() => onSelect(segment.id)}
       className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-ink hover:bg-wash"
     >
-      {segment.synthetic ? (
-        <span aria-hidden className="h-[6px] w-2.5 shrink-0 rounded-t-[2px] border-x border-t border-ink2" />
-      ) : (
-        <EmotionDot emotion={segment.reader_feeling.primary} />
-      )}
+      <EmotionDot emotion={segment.reader_feeling.primary} />
       <span className="min-w-0 flex-1 truncate">{segment.title}</span>
-      <span className="shrink-0 text-xs tabular-nums text-muted">{percent(segment.position_start)}</span>
+      {detail && <span className="shrink-0 text-xs text-muted">{detail}</span>}
     </button>
   );
 }
 
-// ---------- synthetic frame ----------
+function Section({ title, info, children }: { title: string; info?: string; children: React.ReactNode }) {
+  return (
+    <section className="mt-5 border-t border-line pt-4">
+      <div className="flex items-center gap-1.5">
+        <Label>{title}</Label>
+        {info && <InfoTip text={info} align="right" />}
+      </div>
+      <div className="mt-2.5">{children}</div>
+    </section>
+  );
+}
 
-function FrameView({ model, segment, labels, onSelect }: { model: BookModel; segment: Segment; labels: ProfileLabels; onSelect: (id: string) => void }) {
-  const inside = model.children.get(segment.id) ?? [];
-  const parent = segment.parent_id ? model.byId.get(segment.parent_id) : undefined;
+// ---------- nothing selected: the book at a glance ----------
+
+function BookOverview({ model, labels, onSelect }: { model: BookModel; labels: ProfileLabels; onSelect: (id: string) => void }) {
+  const { book } = model;
+  const people = [...book.characters].sort((a, b) => b.segment_count - a.segment_count).slice(0, 5);
+  const intense = [...model.ordered]
+    .sort((a, b) => b.emotional_level.intensity - a.emotional_level.intensity || a.position_start - b.position_start)
+    .slice(0, 3);
+
   return (
     <>
-      <p className="text-xs font-medium text-muted">Story within the story</p>
-      <h2 className="mt-1 font-serif text-[22px] leading-tight text-ink">{segment.title}</h2>
-      <p className="mt-2 text-[13px] leading-relaxed text-ink2">
-        A stretch of the book told by one of its {labels.people.toLowerCase()}. It groups the contexts below; open one to read it.
-      </p>
-      <Facts
-        rows={[
-          ["Told by", displayName(segment.narrator)],
-          ["Span", spanText(model, segment)],
-          ...(parent ? ([["Inside", <div key="p" className="-mx-2 -my-1.5"><ContextLink segment={parent} onSelect={onSelect} /></div>]] as [string, React.ReactNode][]) : []),
-        ]}
-      />
-      <div className="mt-5">
-        <Label>
-          {inside.length} {inside.length === 1 ? "context" : "contexts"} inside
-        </Label>
-        {inside.length === 0 ? (
-          <EmptyState title="No contexts inside this frame" />
+      <div className="flex items-center gap-1.5">
+        <h2 className="font-serif text-[22px] leading-tight text-ink">About this book</h2>
+        <InfoTip text={`A quick summary. Click any block on the left to open a ${labels.scene} and see it in detail.`} align="right" />
+      </div>
+      {book.trailer.logline && <p className="mt-3 font-serif text-[16px] leading-relaxed text-ink2">{book.trailer.logline}</p>}
+
+      <Section title={`Main ${labels.people.toLowerCase()}`}>
+        {people.length === 0 ? (
+          <p className="text-[13px] text-muted">No {labels.people.toLowerCase()} found.</p>
         ) : (
-          <ul className="-mx-2 mt-1.5">
-            {inside.map((child) => (
-              <li key={child.id}>
-                <ContextLink segment={child} onSelect={onSelect} />
+          <ul className="space-y-1.5">
+            {people.map((c) => (
+              <li key={c.id} className="flex items-baseline gap-2 text-[13px]" title={c.description}>
+                <span className="min-w-0 flex-1 truncate font-medium text-ink">{listName(c.name)}</span>
+                <span className="shrink-0 text-xs text-muted">in {count(c.segment_count, labels.scene, labels.scenes)}</span>
               </li>
             ))}
           </ul>
         )}
-      </div>
+      </Section>
+
+      <Section title={`Most intense ${labels.scenes}`}>
+        <ul className="-mx-2">
+          {intense.map((s) => (
+            <li key={s.id}>
+              <SceneLink segment={s} detail={intensityWord(s.emotional_level.intensity)} onSelect={onSelect} />
+            </li>
+          ))}
+        </ul>
+      </Section>
+
+      <p className="mt-6 rounded-lg bg-wash/70 px-3 py-2.5 text-[13px] leading-relaxed text-ink2">
+        Click any block on the left to open a {labels.scene}. Use the ← → keys to move through the book.
+      </p>
     </>
   );
 }
 
-// ---------- a real context ----------
+// ---------- a story told by a character ----------
 
-function SegmentView({ model, bookId, segment, labels, onSelect }: { model: BookModel; bookId: string; segment: Segment; labels: ProfileLabels; onSelect: (id: string) => void }) {
-  const parent = segment.parent_id ? model.byId.get(segment.parent_id) : undefined;
-  const nested = model.children.get(segment.id) ?? [];
-  const storyline = segment.storyline_id ? model.storylines.get(segment.storyline_id) : undefined;
-  const secondary = segment.secondary_storyline_id ? model.storylines.get(segment.secondary_storyline_id) : undefined;
+function FrameView({ model, segment, labels, onSelect }: { model: BookModel; segment: Segment; labels: ProfileLabels; onSelect: (id: string) => void }) {
+  const inside = model.children.get(segment.id) ?? [];
+  return (
+    <>
+      <h2 className="font-serif text-[22px] leading-tight text-ink">{frameTitle(segment)}</h2>
+      <p className="mt-2 text-sm leading-relaxed text-ink2">
+        Part of the book is told by {displayName(segment.narrator)} rather than the main narrator. These are the {labels.scenes} in it.
+      </p>
+      <Section title={`${count(inside.length, labels.scene, labels.scenes)} in this story`}>
+        {inside.length === 0 ? (
+          <EmptyState title={`No ${labels.scenes} inside`} />
+        ) : (
+          <ul className="-mx-2">
+            {inside.map((child) => (
+              <li key={child.id}>
+                <SceneLink segment={child} detail={child.synthetic ? undefined : intensityWord(child.emotional_level.intensity)} onSelect={onSelect} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </Section>
+    </>
+  );
+}
+
+// ---------- one scene ----------
+
+function SceneView({ model, bookId, segment, labels }: { model: BookModel; bookId: string; segment: Segment; labels: ProfileLabels }) {
   const level = segment.emotional_level;
   const feeling = segment.reader_feeling;
-
-  const rows: [string, React.ReactNode][] = [
-    ["Kind", <span key="k" className="capitalize">{words(segment.kind)}</span>],
-    ["Told as", <span key="m" className="capitalize">{segment.narrative_mode}</span>],
-    ["Time", <span key="t" className="capitalize">{segment.time_frame}</span>],
-    ["Place", segment.location ?? <span className="text-muted">Not stated</span>],
-    [labels.storyline, storyline ? storyline.name + (secondary ? `, also ${secondary.name}` : "") : <span className="text-muted">None</span>],
-    ["Where", spanText(model, segment)],
-  ];
+  const present = segment.characters.filter((c) => c.presence === "on_scene");
+  const elsewhere = segment.characters.filter((c) => c.presence !== "on_scene");
+  const nameOf = (c: SegmentCharacter) => listName(model.characters.get(c.id)?.name ?? c.name);
+  const quote = segment.quote_found ? segment.evidence_quote : "";
 
   return (
     <>
       <h2 className="font-serif text-[22px] leading-tight text-ink">{segment.title}</h2>
       <p className="mt-2 text-sm leading-relaxed text-ink2">{segment.summary}</p>
-      <Facts rows={rows} />
 
-      {(parent || nested.length > 0) && (
-        <div className="mt-3 rounded-lg bg-wash/70 px-2 py-2">
-          {parent && (
-            <>
-              <p className="px-2 text-xs text-muted">{parent.synthetic ? "Part of the story" : "Nested inside"}</p>
-              <ContextLink segment={parent} onSelect={onSelect} />
-            </>
-          )}
-          {nested.length > 0 && (
-            <>
-              <p className={`px-2 text-xs text-muted ${parent ? "mt-1.5" : ""}`}>Contains</p>
-              {nested.map((child) => (
-                <ContextLink key={child.id} segment={child} onSelect={onSelect} />
-              ))}
-            </>
-          )}
-        </div>
-      )}
-
-      <Section title="Emotional level">
-        <div className="grid grid-cols-[84px_1fr_44px] items-center gap-x-3 gap-y-2.5 text-[13px]">
-          <span className="text-muted">Intensity</span>
-          <div role="img" aria-label={`Intensity ${level.intensity} of 10`} className="flex gap-[3px]">
-            {Array.from({ length: 10 }, (_, i) => (
-              <span key={i} className={`h-2.5 flex-1 rounded-[2px] ${i < level.intensity ? "bg-ink" : "bg-line"}`} />
+      <Section title={labels.people} info={`Who is physically there, and what each of them feels. Coloured dot = their own emotion.`}>
+        {present.length === 0 ? (
+          <p className="text-[13px] text-ink2">No one is physically present in this {labels.scene}.</p>
+        ) : (
+          <ul className="flex flex-wrap gap-1.5">
+            {present.map((c, i) => (
+              <li key={`${c.id}-${i}`}>
+                <CharacterChip name={nameOf(c)} character={c} description={model.characters.get(c.id)?.description} />
+              </li>
             ))}
-          </div>
-          <span className="text-right font-medium tabular-nums text-ink">{level.intensity} / 10</span>
-
-          <span className="text-muted">Valence</span>
-          <ValenceScale value={level.valence} />
-          <span className="text-right font-medium tabular-nums text-ink">{signed(level.valence)}</span>
-
-          <span className="text-muted">In the text</span>
-          <div className="col-span-2">
-            <EmotionChip emotion={level.dominant_emotion} />
-          </div>
-        </div>
+          </ul>
+        )}
+        {elsewhere.length > 0 && (
+          <p className="mt-2.5 text-xs leading-relaxed text-muted">
+            Also mentioned: {[...new Set(elsewhere.map(nameOf))].join(", ")}
+          </p>
+        )}
       </Section>
 
-      <Section title="What the reader feels">
+      <Section title="What the reader feels" info="How reading this part is likely to make you feel. This can differ from what the characters feel.">
         <div className="flex flex-wrap items-center gap-2">
           <EmotionChip emotion={feeling.primary} strong />
           {feeling.secondary && (
@@ -238,103 +246,83 @@ function SegmentView({ model, bookId, segment, labels, onSelect }: { model: Book
             </>
           )}
         </div>
-        <p className="mt-2 text-sm leading-relaxed text-ink2">{feeling.why}</p>
+        <p className="mt-2.5 text-sm leading-relaxed text-ink">{feeling.why}</p>
       </Section>
 
-      <Section title={labels.people}>
-        {segment.characters.length === 0 ? (
-          <p className="text-[13px] text-muted">No {labels.people.toLowerCase()} in this context.</p>
-        ) : (
-          <>
-            <ul className="flex flex-wrap gap-1.5">
-              {[...segment.characters]
-                .sort((a, b) => PRESENCE_ORDER.indexOf(a.presence) - PRESENCE_ORDER.indexOf(b.presence))
-                .map((c, i) => (
-                  <li key={`${c.id}-${i}`}>
-                    <CharacterChip character={c} model={model} />
-                  </li>
-                ))}
-            </ul>
-            <p className="mt-2.5 flex flex-wrap gap-x-3.5 gap-y-1 text-[11px] text-muted">
-              {PRESENCE_ORDER.filter((p) => segment.characters.some((c) => c.presence === p)).map((p) => (
-                <span key={p} className="flex items-center gap-1.5">
-                  <span aria-hidden className={`h-2.5 w-4 rounded-full ${PRESENCE_STYLE[p].swatch}`} />
-                  {PRESENCE_STYLE[p].label}
-                </span>
+      <Section title="Emotional level" info="Emotional intensity: how strongly charged this part is, from calm to very strong. Mood: how dark or bright it feels.">
+        <div className="space-y-3.5 text-[13px]">
+          <div>
+            <div className="flex items-baseline justify-between">
+              <span className="text-ink2">Emotional intensity</span>
+              <span className="font-medium text-ink">
+                {capitalize(intensityWord(level.intensity))} <span className="text-[11px] font-normal tabular-nums text-muted">{level.intensity}/10</span>
+              </span>
+            </div>
+            <div role="img" aria-label={`Emotional intensity ${level.intensity} of 10`} className="mt-1.5 flex gap-[3px]">
+              {Array.from({ length: 10 }, (_, i) => (
+                <span key={i} className={`h-2.5 flex-1 rounded-[2px] ${i < level.intensity ? "bg-ink" : "bg-line"}`} />
               ))}
-            </p>
-          </>
-        )}
+            </div>
+          </div>
+          <div>
+            <div className="flex items-baseline justify-between">
+              <span className="text-ink2">Mood</span>
+              <span className="font-medium text-ink">
+                {capitalize(moodWord(level.valence))}{" "}
+                <span className="text-[11px] font-normal tabular-nums text-muted">
+                  {level.valence > 0 ? "+" : ""}
+                  {level.valence}
+                </span>
+              </span>
+            </div>
+            <MoodScale value={level.valence} />
+          </div>
+        </div>
       </Section>
 
-      {segment.quote_found && segment.evidence_quote && (
+      {quote && (
         <Section title="Evidence from the text">
-          <blockquote className="border-l-2 pl-3 font-serif text-[15px] italic leading-relaxed text-ink" style={{ borderColor: emotionTint(feeling.primary, 0.9) }}>
-            “{segment.evidence_quote}”
+          <blockquote className="border-l-[3px] pl-3.5 font-serif text-[16px] italic leading-relaxed text-ink" style={{ borderColor: emotionTint(feeling.primary, 0.9) }}>
+            “{quote}”
           </blockquote>
         </Section>
       )}
 
-      <Section title="Original text">
-        <SegmentText key={segment.id} bookId={bookId} segment={segment} />
+      <Section title="The original text">
+        <SceneText key={segment.id} bookId={bookId} segment={segment} quote={quote} noun={labels.scene} />
       </Section>
     </>
   );
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section className="mt-5 border-t border-line pt-4">
-      <Label>{title}</Label>
-      <div className="mt-2.5">{children}</div>
-    </section>
-  );
-}
-
-function ValenceScale({ value }: { value: number }) {
+function MoodScale({ value }: { value: number }) {
   const at = ((value + 5) / 10) * 100;
   return (
-    <div role="img" aria-label={`Valence ${signed(value)} on a scale from minus 5 to plus 5`}>
-      <div className="relative h-2.5">
-        <span className="absolute inset-x-0 top-1 h-0.5 rounded bg-line" />
-        <span className="absolute top-1 h-0.5 bg-ink" style={{ left: `${Math.min(at, 50)}%`, width: `${Math.abs(at - 50)}%` }} />
-        <span className="absolute top-0 left-1/2 h-2.5 w-px bg-ink2" />
-        <span className="absolute top-0 h-2.5 w-2.5 -translate-x-1/2 rounded-full border-2 border-card bg-ink" style={{ left: `${at}%` }} />
+    <div role="img" aria-label={`Mood ${moodWord(value)}`} className="mt-1.5">
+      <div className="relative h-3">
+        <span className="absolute inset-x-0 top-[3px] h-1.5 rounded-full" style={{ background: "linear-gradient(90deg, #3a3833, #c9c5ba 50%, #f2d27a)" }} />
+        <span className="absolute top-0 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-card bg-ink shadow" style={{ left: `${at}%` }} />
       </div>
-      <div className="mt-0.5 flex justify-between text-[10px] text-muted">
-        <span>−5 negative</span>
-        <span>0</span>
-        <span>positive +5</span>
+      <div className="mt-0.5 flex justify-between text-[11px] text-muted">
+        <span>dark</span>
+        <span>bright</span>
       </div>
     </div>
   );
 }
 
-const PRESENCE_ORDER: Presence[] = ["on_scene", "remote", "mentioned"];
-const PRESENCE_STYLE: Record<Presence, { label: string; chip: string; swatch: string }> = {
-  on_scene: { label: "On scene", chip: "border border-ink bg-ink text-white", swatch: "bg-ink" },
-  remote: { label: "Remote (letter, phone, message)", chip: "border border-dashed border-ink2 text-ink", swatch: "border border-dashed border-ink2" },
-  mentioned: { label: "Mentioned only", chip: "border border-ink2/50 text-ink", swatch: "border border-ink2/50" },
-};
-
-function CharacterChip({ character, model }: { character: SegmentCharacter; model: BookModel }) {
-  const global = model.characters.get(character.id);
-  const name = displayName(global?.name ?? character.name);
-  const style = PRESENCE_STYLE[character.presence];
-  const solid = character.presence === "on_scene";
-  const called = character.name !== name && character.name.toLowerCase() !== "narrator" ? `Called “${character.name}” here. ` : "";
+function CharacterChip({ name, character, description }: { name: string; character: SegmentCharacter; description?: string }) {
   return (
     <span
-      title={`${style.label}. ${called}${global?.description ?? ""}`.trim()}
-      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] leading-none ${style.chip} ${
-        character.role === "main" ? "font-semibold" : ""
+      title={description}
+      className={`inline-flex items-center gap-1.5 rounded-full border border-ink/15 bg-wash px-2.5 py-1 text-[13px] leading-none text-ink ${
+        character.role === "main" ? "font-semibold" : "font-medium"
       }`}
     >
-      <span className="sr-only">{style.label}: </span>
       {name}
       {character.emotion && (
-        <span className={`flex items-center gap-1 border-l pl-1.5 text-[11px] font-normal ${solid ? "border-white/30 text-white/85" : "border-line text-ink2"}`}>
-          <span aria-hidden className={`h-2 w-2 rounded-full ${solid ? "ring-1 ring-white/80" : ""}`} style={{ background: emotionTint(character.emotion, 1) }} />
+        <span className="flex items-center gap-1 border-l border-ink/15 pl-1.5 text-[11px] font-normal text-ink2">
+          <EmotionDot emotion={character.emotion} size={8} />
           {emotionLabel(character.emotion).toLowerCase()}
         </span>
       )}
@@ -344,7 +332,33 @@ function CharacterChip({ character, model }: { character: SegmentCharacter; mode
 
 // ---------- original text ----------
 
-function SegmentText({ bookId, segment }: { bookId: string; segment: Segment }) {
+const normalize = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+/** IDs of the sentences that contain the evidence quote (it may span two or more). */
+function quoteSentences(sentences: TextSentence[], quote: string): Set<string> {
+  const target = normalize(quote);
+  if (!target) return new Set();
+  let joined = "";
+  const spans: { id: string; from: number; to: number }[] = [];
+  for (const s of sentences) {
+    if (!s.in_range) continue;
+    const from = joined.length;
+    joined += normalize(s.text) + " ";
+    spans.push({ id: s.id, from, to: joined.length });
+  }
+  // Exact match first, then the first words of the quote (quotes can be lightly trimmed).
+  const probes = [target, target.split(" ").slice(0, 6).join(" ")];
+  for (const probe of probes) {
+    const at = joined.indexOf(probe);
+    if (at >= 0) {
+      const end = at + probe.length;
+      return new Set(spans.filter((s) => s.to > at && s.from < end).map((s) => s.id));
+    }
+  }
+  return new Set();
+}
+
+function SceneText({ bookId, segment, quote, noun }: { bookId: string; segment: Segment; quote: string; noun: string }) {
   const [sentences, setSentences] = useState<TextSentence[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [limit, setLimit] = useState(TEXT_STEP);
@@ -386,9 +400,11 @@ function SegmentText({ bookId, segment }: { bookId: string; segment: Segment }) 
       </div>
     );
   }
-  if (sentences.length === 0) return <p className="text-[13px] text-muted">No text for this context.</p>;
+  if (sentences.length === 0) return <p className="text-[13px] text-muted">No text for this {noun}.</p>;
 
-  // Show up to `limit` of the context's own sentences; the rest waits behind "show more".
+  const highlighted = quote ? quoteSentences(sentences, quote) : new Set<string>();
+
+  // Show up to `limit` of the scene's own sentences; the rest waits behind "show more".
   const total = sentences.filter((s) => s.in_range).length;
   let seen = 0;
   const shown: TextSentence[] = [];
@@ -403,24 +419,33 @@ function SegmentText({ bookId, segment }: { bookId: string; segment: Segment }) 
     if (last && last[0].paragraph === s.paragraph) last.push(s);
     else paragraphs.push([s]);
   }
-  const tint = emotionTint(segment.reader_feeling.primary, 0.2);
+  const tint = emotionTint(segment.reader_feeling.primary, 0.28);
 
   return (
     <>
-      <p className="mb-2.5 flex items-center gap-1.5 text-[11px] text-muted">
-        <span aria-hidden className="h-2.5 w-4 rounded-[2px]" style={{ background: tint }} />
-        Highlighted: this context ({total} {total === 1 ? "sentence" : "sentences"}). Grey: the text around it.
+      <p className="mb-2.5 text-[11px] leading-relaxed text-muted">
+        {highlighted.size > 0 && (
+          <>
+            <span aria-hidden className="mr-1 inline-block h-2.5 w-4 rounded-[2px] align-[-1px]" style={{ background: tint }} />
+            Highlighted: the line quoted above.{" "}
+          </>
+        )}
+        Grey: the text just before and after this {noun}.
       </p>
       <div className="space-y-2.5 font-serif text-[15px] leading-[1.65]">
         {paragraphs.map((paragraph) => (
           <p key={paragraph[0].paragraph}>
             {paragraph.map((s) =>
-              s.in_range ? (
+              !s.in_range ? (
+                <span key={s.id} className="text-muted/80">
+                  {s.text}{" "}
+                </span>
+              ) : highlighted.has(s.id) ? (
                 <mark key={s.id} className="rounded-[2px] box-decoration-clone px-px text-ink" style={{ background: tint }}>
                   {s.text}{" "}
                 </mark>
               ) : (
-                <span key={s.id} className="text-muted">
+                <span key={s.id} className="text-ink">
                   {s.text}{" "}
                 </span>
               ),

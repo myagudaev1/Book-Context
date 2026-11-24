@@ -1,5 +1,5 @@
 import { EMOTION_COLOR, emotionLabel } from "../emotions";
-import { signed, words } from "../labels";
+import { frameTitle, intensityWord, moodWord } from "../labels";
 import type { Segment } from "../types";
 
 export interface Hover {
@@ -7,11 +7,12 @@ export interface Hover {
   rect: DOMRect;
 }
 
-/** One floating tooltip shared by the lanes and the arc chart. */
+/** One floating tooltip shared by the lanes and the mood chart. */
 export function SegmentTooltip({ segment, rect }: { segment: Segment; rect: DOMRect }) {
   const below = rect.top < 130;
   const x = Math.max(150, Math.min(window.innerWidth - 150, rect.left + rect.width / 2));
   const feeling = segment.reader_feeling.primary;
+  const level = segment.emotional_level;
   return (
     <div
       role="tooltip"
@@ -22,22 +23,26 @@ export function SegmentTooltip({ segment, rect }: { segment: Segment; rect: DOMR
         transform: below ? "translate(-50%, 0)" : "translate(-50%, -100%)",
       }}
     >
-      <p className="text-[13px] font-semibold leading-snug">{segment.title}</p>
       {segment.synthetic ? (
-        <p className="mt-1 text-xs text-white/70">Frame story told by {segment.narrator}</p>
+        <>
+          <p className="text-[13px] font-semibold leading-snug">{frameTitle(segment)}</p>
+          <p className="mt-1 text-xs text-white/70">Click to see what happens in it</p>
+        </>
       ) : (
         <>
-          <p className="mt-0.5 text-xs capitalize text-white/60">{words(segment.kind)}</p>
+          <p className="text-[13px] font-semibold leading-snug">{segment.title}</p>
           <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-            <dt className="text-white/60">Intensity</dt>
-            <dd className="tabular-nums">{segment.emotional_level.intensity} / 10</dd>
-            <dt className="text-white/60">Valence</dt>
-            <dd className="tabular-nums">{signed(segment.emotional_level.valence)}</dd>
             <dt className="text-white/60">Reader feels</dt>
             <dd className="flex items-center gap-1.5">
               <span className="inline-block h-2.5 w-2.5 rounded-full ring-1 ring-white/70" style={{ background: EMOTION_COLOR[feeling] }} />
               {emotionLabel(feeling)}
             </dd>
+            <dt className="text-white/60">Emotional intensity</dt>
+            <dd>
+              {intensityWord(level.intensity)} <span className="tabular-nums text-white/50">({level.intensity}/10)</span>
+            </dd>
+            <dt className="text-white/60">Mood</dt>
+            <dd>{moodWord(level.valence)}</dd>
           </dl>
         </>
       )}

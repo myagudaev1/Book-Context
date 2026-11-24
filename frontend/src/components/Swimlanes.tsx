@@ -1,6 +1,6 @@
-import type { CSSProperties } from "react";
+import { Fragment, type CSSProperties } from "react";
 import { EMOTION_COLOR, emotionLabel, intensityOpacity } from "../emotions";
-import { GUTTER, PLOT_PAD_RIGHT, signed, type ProfileLabels } from "../labels";
+import { frameTitle, GUTTER, intensityWord, moodWord, PLOT_PAD_RIGHT, shortChapter, type ProfileLabels } from "../labels";
 import type { BookModel } from "../model";
 import type { Segment } from "../types";
 
@@ -63,7 +63,7 @@ export function Swimlanes({ model, labels, selectedId, hoverId, filter, onFilter
           {ticks.map((c) => (
             <span
               key={c.index}
-              title={c.title}
+              title={shortChapter(c.title, c.index) === c.title ? c.title : `${shortChapter(c.title, c.index)}: ${c.title}`}
               className="absolute top-0 -translate-x-1/2 px-1 text-[11px] tabular-nums leading-[18px] text-muted"
               style={{ left: `${c.position * 100}%` }}
             >
@@ -75,40 +75,45 @@ export function Swimlanes({ model, labels, selectedId, hoverId, filter, onFilter
 
       {frameRows > 0 && (
         <Row
-          label={<span className="text-[11px] text-muted" title="A story told by a character inside the book">Stories within the story</span>}
+          label={<span className="text-[11px] text-muted" title="Parts of the book told by one of its characters">Told by a character</span>}
           height={frameRows * FRAME_ROW + 4}
         >
           {frames.map(({ segment: f, depth }) => {
             const active = f.id === selectedId;
-            const rightAligned = f.position_start > 0.7;
+            const label = frameLabelBox(frames, f, depth);
             return (
-              <button
-                key={f.id}
-                type="button"
-                aria-label={`Frame: ${f.title}`}
-                aria-pressed={active}
-                {...hoverProps(f)}
-                className="absolute min-w-[10px] rounded-sm"
-                style={{
-                  left: `${f.position_start * 100}%`,
-                  width: `${(f.position_end - f.position_start) * 100}%`,
-                  top: depth * FRAME_ROW,
-                  height: FRAME_ROW,
-                }}
-              >
-                <span
-                  className={`absolute bottom-[8px] whitespace-nowrap text-[11px] leading-none ${
-                    active ? "font-semibold text-ink" : "text-ink2"
-                  } ${rightAligned ? "right-0" : "left-0"}`}
-                >
-                  {f.title}
+              <Fragment key={f.id}>
+                <span aria-hidden className="pointer-events-none absolute" style={{ ...label, top: depth * FRAME_ROW + 2 }}>
+                  <span
+                    title={frameTitle(f)}
+                    onClick={() => onSelect(f.id)}
+                    onMouseEnter={(e) => onHover(f.id, e.currentTarget)}
+                    onMouseLeave={() => onHover(null)}
+                    className={`pointer-events-auto cursor-pointer truncate text-[11px] leading-[12px] ${active ? "font-semibold text-ink" : "text-ink2"}`}
+                  >
+                    {frameTitle(f, true)}
+                  </span>
                 </span>
-                <span
-                  className={`absolute inset-x-0 bottom-0 h-[6px] rounded-t-[3px] border-x border-t ${
-                    active || f.id === hoverId ? "border-ink border-x-2 border-t-2" : "border-ink2/70"
-                  }`}
-                />
-              </button>
+                <button
+                  type="button"
+                  aria-label={frameTitle(f)}
+                  aria-pressed={active}
+                  {...hoverProps(f)}
+                  className="absolute min-w-[10px] rounded-sm"
+                  style={{
+                    left: `${f.position_start * 100}%`,
+                    width: `${(f.position_end - f.position_start) * 100}%`,
+                    top: depth * FRAME_ROW + 14,
+                    height: FRAME_ROW - 14,
+                  }}
+                >
+                  <span
+                    className={`absolute inset-x-0 bottom-0 h-[6px] rounded-t-[3px] border-x border-t ${
+                      active || f.id === hoverId ? "border-ink border-x-2 border-t-2" : "border-ink2/70"
+                    }`}
+                  />
+                </button>
+              </Fragment>
             );
           })}
         </Row>
@@ -125,7 +130,7 @@ export function Swimlanes({ model, labels, selectedId, hoverId, filter, onFilter
               <button
                 type="button"
                 aria-pressed={filter === storyline.id}
-                title={`${storyline.description}\n\nClick to focus on this ${labels.storyline.toLowerCase()}.`}
+                title={`${storyline.description}\n\nClick to show only this ${labels.thread}.`}
                 onClick={() => onFilter(filter === storyline.id ? null : storyline.id)}
                 className={`mt-[13px] line-clamp-2 rounded text-left text-xs leading-[14px] hover:text-ink ${
                   filter === storyline.id ? "font-semibold text-ink" : "font-medium text-ink2"
@@ -150,9 +155,9 @@ export function Swimlanes({ model, labels, selectedId, hoverId, filter, onFilter
                   key={s.id}
                   type="button"
                   aria-pressed={active}
-                  aria-label={`${s.title}. Intensity ${s.emotional_level.intensity} of 10, valence ${signed(
+                  aria-label={`${s.title}. Emotional intensity ${intensityWord(s.emotional_level.intensity)}, mood ${moodWord(
                     s.emotional_level.valence,
-                  )}, reader feels ${emotionLabel(s.reader_feeling.primary)}.`}
+                  )}, the reader feels ${emotionLabel(s.reader_feeling.primary)}.`}
                   {...hoverProps(s)}
                   className={`absolute min-w-[6px] rounded-[3px] ${active ? "z-10 outline-2 outline-offset-1 outline-ink" : hot ? "z-10 outline-1 outline-offset-1 outline-ink" : ""}`}
                   style={{
@@ -174,6 +179,24 @@ export function Swimlanes({ model, labels, selectedId, hoverId, filter, onFilter
       })}
     </div>
   );
+}
+
+/** Where a bracket's label may go, as % of the row, so that
+ * labels on the same row never overlap. Normally from the bracket's start up to the next
+ * bracket. A last bracket near the right edge is right-aligned instead, and it shares the room
+ * after the previous bracket with that bracket's label, half each. */
+function frameLabelBox(frames: BookModel["frames"], f: Segment, depth: number): CSSProperties {
+  const row = frames.filter((x) => x.depth === depth).map((x) => x.segment);
+  const i = row.indexOf(f);
+  const pct = (v: number) => `${v * 100}%`;
+  const squeezed = (x: Segment | undefined) => x !== undefined && x === row[row.length - 1] && 1 - x.position_start < 0.2;
+  if (squeezed(f)) {
+    const from = i > 0 ? (row[i - 1].position_end + 1) / 2 : 0;
+    return { right: 0, width: pct(1 - from), display: "flex", justifyContent: "flex-end" };
+  }
+  const next = row[i + 1];
+  const end = !next ? 1 : squeezed(next) ? (f.position_end + 1) / 2 : next.position_start;
+  return { left: pct(f.position_start), maxWidth: pct(end - f.position_start), display: "flex" };
 }
 
 function Row({ label, height, dimmed = false, children }: { label: React.ReactNode; height: number; dimmed?: boolean; children: React.ReactNode }) {

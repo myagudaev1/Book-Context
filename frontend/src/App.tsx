@@ -3,15 +3,15 @@ import { API_URL } from "./api";
 import { ArcChart } from "./components/ArcChart";
 import { ContextPanel } from "./components/ContextPanel";
 import { Legend } from "./components/Legend";
-import { ProfileBadge, WarningsIndicator } from "./components/ProfileBadge";
+import { ProfileBadge } from "./components/ProfileBadge";
 import { SegmentTooltip, type Hover } from "./components/SegmentTooltip";
 import { StageProgress } from "./components/StageProgress";
 import { Swimlanes } from "./components/Swimlanes";
 import { Trailer } from "./components/Trailer";
-import { BookSelect, BookShelf, DropZone } from "./components/Upload";
+import { BookSelect, BookShelf, DropZone, NewBookButton } from "./components/Upload";
 import { buttonClass, Card, CardHeader, EmptyState, ErrorState, Skeleton } from "./components/ui";
 import { useBook } from "./hooks/useBook";
-import { PROFILES } from "./labels";
+import { PROFILES, realIssues } from "./labels";
 import { buildModel, neighbours } from "./model";
 
 export default function App() {
@@ -35,13 +35,13 @@ export default function App() {
 
   const selected = (selectedId && model?.byId.get(selectedId)) || null;
 
-  // Left / right arrows step through the contexts while the panel is open; Esc closes it.
+  // Left / right arrows step through the scenes (from the first one when nothing is open); Esc closes the panel.
   useEffect(() => {
-    if (!model || !selected) return;
+    if (!model) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       if (e.metaKey || e.ctrlKey || e.altKey || target.closest("input, select, textarea, dialog[open]")) return;
-      const { prev, next } = neighbours(model, selected);
+      const { prev, next } = selected ? neighbours(model, selected) : { prev: null, next: model.ordered[0] ?? null };
       if (e.key === "ArrowLeft" && prev) setSelectedId(prev.id);
       else if (e.key === "ArrowRight" && next) setSelectedId(next.id);
       else if (e.key === "Escape") setSelectedId(null);
@@ -54,43 +54,32 @@ export default function App() {
   }, [model, selected]);
 
   const labels = PROFILES[book?.profile.profile ?? "narrative_fiction"];
+  const usedFeelings = useMemo(() => new Set(model?.ordered.map((s) => s.reader_feeling.primary) ?? []), [model]);
   const hoveredSegment = hover && model ? model.byId.get(hover.id) : undefined;
 
   return (
     <div className="mx-auto min-h-screen max-w-[1680px] px-6 pb-10">
-      <header className="flex min-h-[72px] items-center gap-4 py-3">
-        <button type="button" onClick={state.close} className="shrink-0 rounded text-left" title="Back to the start screen">
-          <span className="block text-[11px] font-semibold uppercase tracking-[0.12em] text-muted">Book Context</span>
-        </button>
-        {book && (
-          <>
-            <span aria-hidden className="h-8 w-px bg-line" />
-            <div className="min-w-0">
-              <h1 className="truncate font-serif text-[22px] leading-tight text-ink" title={book.meta.title}>{book.meta.title}</h1>
-              <div className="mt-1 flex items-center gap-2">
-                <p className="truncate text-xs text-muted">
-                  {[
-                    book.meta.author,
-                    `${book.meta.word_count.toLocaleString("en-US")} words`,
-                    `${model?.ordered.length ?? 0} contexts`,
-                    `${book.storylines.length} ${labels.storylines.toLowerCase()}`,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
-                <div className="flex shrink-0 items-center gap-2">
-                  <ProfileBadge profile={book.profile} onOverride={state.overrideProfile} />
-                  <WarningsIndicator warnings={book.warnings} />
-                </div>
-              </div>
+      <header className="flex min-h-[76px] items-center gap-4 py-3">
+        {book ? (
+          <div className="min-w-0">
+            <h1 className="truncate font-serif text-[24px] leading-tight text-ink" title={book.meta.title}>
+              {book.meta.title}
+              {book.meta.author && <span className="ml-2.5 font-sans text-[15px] text-muted">{book.meta.author}</span>}
+            </h1>
+            <div className="mt-0.5">
+              <ProfileBadge profile={book.profile} wordCount={book.meta.word_count} sceneCount={model?.ordered.length ?? 0} onOverride={state.overrideProfile} />
             </div>
-          </>
+          </div>
+        ) : (
+          <button type="button" onClick={state.close} className="shrink-0 rounded text-left" title="Back to the start screen">
+            <span className="block text-[11px] font-semibold uppercase tracking-[0.12em] text-muted">Book Context</span>
+          </button>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {phase !== "idle" && (
             <>
               <BookSelect books={state.books} currentId={bookId} onOpen={state.open} />
-              <DropZone compact onFile={state.upload} busy={state.uploading} />
+              <NewBookButton onFile={state.upload} busy={state.uploading} />
             </>
           )}
         </div>
@@ -112,15 +101,15 @@ export default function App() {
 
       {phase === "idle" && (
         <main className="mx-auto max-w-3xl pt-10">
-          <h1 className="font-serif text-4xl leading-tight text-ink">See how a book feels, context by context.</h1>
+          <h1 className="font-serif text-4xl leading-tight text-ink">See how a book feels, scene by scene.</h1>
           <p className="mt-3 max-w-2xl text-[15px] leading-relaxed text-ink2">
-            Upload a book to split it into its contexts, see the emotional level, the people and the reader's feeling in
-            each one, and get a script for a 30-second trailer.
+            Upload a book to split it into scenes, see how intense each one is, who is in it and what the reader feels, and
+            get a script for a 30-second trailer.
           </p>
           <div className="mt-8">
             <DropZone onFile={state.upload} busy={state.uploading} />
           </div>
-          <h2 className="mt-10 mb-3 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">Already analysed</h2>
+          <h2 className="mt-10 mb-3 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">Books you have already opened</h2>
           <BookShelf books={state.books} error={state.booksError} onOpen={state.open} onRetry={state.refreshBooks} />
         </main>
       )}
@@ -168,13 +157,14 @@ export default function App() {
           <div className="min-w-0 space-y-5">
             <Card>
               <CardHeader
-                title={`${labels.storylines} across the book`}
+                title={`The book, ${labels.scene} by ${labels.scene}`}
+                info={`Each row is a ${labels.thread}: a line of the ${labels.scene === "scene" ? "story" : "book"} that comes back in different places. Click a block to read that ${labels.scene}, or a ${labels.thread} name to show only that ${labels.thread}.`}
                 hint={
                   <>
-                    Each block is one context, placed where it happens in the book (left = start, right = end). Click a
-                    block to open it; click a {labels.storyline.toLowerCase()} name to focus on it.
+                    Each block is a {labels.scene}, placed where it happens in the book. Rows are the {labels.threads} it belongs to. Colour
+                    shows what the reader feels.
                     {book.stats.failed_chunks.length > 0 &&
-                      ` ${book.stats.failed_chunks.length} part(s) of the book could not be analysed and show as gaps.`}
+                      ` ${book.stats.failed_chunks.length} part(s) of the book could not be read and show as gaps.`}
                   </>
                 }
                 action={
@@ -185,7 +175,7 @@ export default function App() {
                       onChange={(e) => setFilter(e.target.value || null)}
                       className="max-w-[230px] truncate rounded-lg border border-line bg-card px-2 py-1.5 text-xs font-medium text-ink hover:border-ink2/50"
                     >
-                      <option value="">All {labels.storylines.toLowerCase()}</option>
+                      <option value="">All {labels.threads}</option>
                       {book.storylines.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}
@@ -196,8 +186,8 @@ export default function App() {
                 }
               />
               {model.ordered.length === 0 ? (
-                <EmptyState title="No contexts were found in this book">
-                  Try another book type from the badge in the header, or upload the book again.
+                <EmptyState title={`No ${labels.scenes} were found in this book`}>
+                  Try another book type with the pencil next to the book title, or upload the book again.
                 </EmptyState>
               ) : (
                 <>
@@ -211,9 +201,11 @@ export default function App() {
                     onHover={onHover}
                     onSelect={setSelectedId}
                   />
-                  <div className="mt-2 border-t border-line pt-1">
+                  <Legend labels={labels} used={usedFeelings} hasNested={book.stats.nested_segments > 0} hasFrames={model.frames.length > 0} />
+                  <div className="border-t border-line pb-2">
                     <ArcChart
                       model={model}
+                      labels={labels}
                       selectedId={selectedId}
                       hoverId={hover?.id ?? null}
                       filter={filter}
@@ -221,14 +213,14 @@ export default function App() {
                       onSelect={setSelectedId}
                     />
                   </div>
-                  <Legend hasNested={book.stats.nested_segments > 0} hasFrames={model.frames.length > 0} />
                 </>
               )}
             </Card>
 
             <Trailer
               model={model}
-              selectedId={selectedId}
+              labels={labels}
+              issues={realIssues(book.warnings, labels)}
               busy={state.trailerBusy}
               error={state.trailerError}
               onRegenerate={state.regenerateTrailer}
