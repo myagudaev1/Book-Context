@@ -1,0 +1,248 @@
+# Book Context Analyzer (Videfy take-home task)
+
+Read this file before every task. It is the single source of truth for the project. If a request conflicts with this file, ask before acting.
+
+## 1. Goal
+
+A local web app. The user uploads any book (TXT or DRM-free EPUB): a novel like Harry Potter, a self-help book like Rich Dad Poor Dad, a memoir, a story collection, a play. The app:
+
+1. Splits the book into **all of its contexts** and shows them in a visual representation.
+2. For **each context**, shows:
+   - its **emotional level**
+   - the **characters** in it
+   - what the **reader feels** while reading it
+3. Uses all contexts to write a **script for a 30-second trailer** of the book.
+
+Deadline: live demo on Thursday 26 Nov 2026 at 8:15. A reliable, clear, good-looking core beats extra features. Do not build anything outside this file without asking.
+
+### Out of scope
+
+PDF input, DRM-protected books, image-based books (comics, picture books), video rendering, user accounts, deployment, databases, character appearance bibles, multi-language UI.
+
+## 2. Definitions (the heart of the task)
+
+### 2.1 Context = two levels
+
+**Segment** (the unit the user clicks on)
+- The smallest continuous stretch of text where the **place, the time, the set of characters present, and the action** stay the same. In expository non-fiction: one idea, one argument or one anecdote.
+- A new segment starts when any of these changes: place, time (a jump, a flashback, "the next morning"), the set of characters present, or the action / idea.
+- Addressed by **sentence IDs** (`start`, `end`), never by paragraph or chapter. A segment can be one sentence long (a two-line flashback) or cross a chapter break. Chapters are metadata only.
+- Segments can be **nested**: a flashback inside a scene, a story told by a character, a letter being read. `parent_id` points to the containing segment. Maximum depth 3 (needed for frame narratives like *Frankenstein*).
+- `narrative_mode`: `scene` (events shown roughly in real time), `summary` ("three years passed"), `description` (setting or character description, little action), `reflection` (narrator commentary). Summaries are valid segments, but they are not scenes.
+- `kind` (depends on the book profile): `scene`, `flashback`, `flash_forward`, `dream`, `letter`, `story_within_story`, `anecdote`, `lesson`, `argument`, `example`.
+- `time_frame`: `present`, `past`, `future`, `imagined`, relative to the main narrative.
+
+**Storyline** (a thread through the book)
+- A group of segments that belong to the same thread. **Not continuous**: it can appear in chapters 2, 9 and 17.
+- Fiction, memoir, play: plots and subplots. Expository: themes. Collection: one storyline group per story.
+- 3 to 12 storylines per book. Every segment has one primary storyline and at most one secondary. Every storyline has at least 2 segments.
+
+### 2.2 Emotional level (per segment)
+
+| Field | Scale | Meaning |
+| --- | --- | --- |
+| `intensity` | 1 to 10 | How emotionally charged the passage is |
+| `valence` | -5 to +5 | Negative to positive feeling of the passage |
+| `dominant_emotion` | one value from the emotion list | The main emotion present in the text and its characters |
+
+Intensity anchors (put these in the prompt):
+- Fiction / memoir: 1 = routine, flat, informational. 3 = mild feeling. 5 = clear emotional charge (worry, warmth, an argument). 7 = strong (fear, grief, confrontation, a reveal). 10 = extreme (life or death, devastating loss, the climax).
+- Expository: 1 = neutral definition or instruction. 5 = a vivid personal story or a strong opinion. 10 = a personal crisis or a provocative core claim.
+
+### 2.3 Characters (per segment)
+
+Each entry: `name`, `aliases_seen`, `type` (`character`, `real_person`, `author`, `narrator`, `persona`, `group`, `animal`), `presence`, `role` (`main`, `supporting`), and optional `emotion` (that character's own feeling, from the emotion list).
+
+`presence` matters: only `on_scene` characters are physically there.
+- `on_scene`: physically present in the segment
+- `mentioned`: talked or thought about, not present
+- `remote`: present through a letter, phone, message
+- Use `Narrator` for an unnamed first-person narrator. "Rich Dad" and "Poor Dad" are `persona`.
+
+### 2.4 Reader feeling (per segment)
+
+`reader_feeling`: `primary` and optional `secondary` from the emotion list, plus `why` (one short sentence).
+
+The reader's feeling is **not** the character's feeling: a calm villain can terrify the reader, and a dry chapter about money can inspire.
+
+### 2.5 Emotion list (fixed, used everywhere)
+
+`joy, trust, fear, surprise, sadness, disgust, anger, anticipation, suspense, curiosity, inspiration, amusement`
+
+One fixed color per emotion, shared across the whole UI.
+
+### 2.6 Book profiles
+
+Detected once per book, user can override in the UI. The profile changes prompt wording and UI labels only, not the data model.
+
+| Profile | Example | Typical segment kinds | UI label for people | UI label for storylines |
+| --- | --- | --- | --- | --- |
+| `narrative_fiction` | Harry Potter | scene, flashback, dream, letter | Characters | Storylines |
+| `memoir` | a biography | scene, flashback, reflection | People | Life threads |
+| `expository` | Rich Dad Poor Dad | anecdote, lesson, argument, example | People | Themes |
+| `collection` | short stories | as fiction, per story | Characters | Stories |
+| `play` | Hamlet | scene | Characters | Storylines |
+
+## 3. Pipeline
+
+```
+upload -> ingest -> profile -> number sentences -> chunk -> extract (parallel)
+       -> validate and join -> merge characters -> storylines -> trailer -> book.json (cached)
+```
+
+1. **Ingest**: EPUB via `ebooklib` + BeautifulSoup following the spine; TXT via `charset-normalizer`. DRM check (`META-INF/encryption.xml` or parse failure) returns a clear error. Strip Project Gutenberg headers and footers. Chapter detection fallback chain: EPUB spine/TOC, then heading regexes (Chapter 12, CHAPTER XII, Part Two, Lesson 3, a roman numeral or number alone on a line, "Глава 3"), then scene-break markers (`***`, `* * *`, `#`), then no chapters. Drop front and back matter by title rules, then a cheap LLM yes/no check on the first and last 3 sections.
+2. **Profile**: one cheap LLM call on 3 samples (start, middle, end, about 3k tokens total) returning `{profile, genre, pov, language, confidence}`.
+3. **Number sentences**: paragraphs then sentences (`pysbd`). IDs like `P0412.S3`. Chapter starts become inline markers `<<CHAPTER 7: title>>`.
+4. **Chunk**: about 8k tokens, cut only between paragraphs. Each chunk carries read-only context: the last 2 to 3 paragraphs of the previous chunk and the summary of the last open segment.
+5. **Extract**: one cheap-model call per chunk, in parallel (asyncio semaphore, 6). Returns segments as JSON (schema in section 5). Prompts forbid using outside knowledge of the book: "Use only the text given. Do not use what you know about this book or any film of it."
+6. **Validate and join**: pydantic validation, one retry with the error message, then mark the chunk failed and continue. Code checks: IDs exist, start <= end, children inside parents, siblings do not overlap, scores in range, evidence quote found in the range (fuzzy match; if not found, lower `confidence`). Join segments with `continues_previous: true` to the previous chunk's last open segment if characters and location mostly match.
+7. **Merge characters**: one strong-model call with all names, aliases, types and segment IDs (not the book text). Returns a global list `{id, name, aliases, type, description}` and a local-to-global map.
+8. **Storylines**: one strong-model call with each segment's ID, position, kind, summary, characters and `storyline_hint`. Returns storylines and assignments. Validate in code (every segment assigned, 3 to 12 storylines, none with fewer than 2 segments).
+9. **Trailer**: segment selection in code, then one strong-model call (section 6).
+10. **Save** `book.json` to `backend/cache/{sha256_of_file}_{prompts_hash}.json`, where `prompts_hash` is a short hash of all prompt versions (`backend.config.prompts_hash`), so changing any prompt version invalidates the cache.
+
+## 4. Models and config
+
+All LLM calls go through **LiteLLM** so providers are swappable. Models are set in `config.yaml`, never hardcoded:
+
+```yaml
+models:
+  cheap: anthropic/claude-haiku-5-5     # front-matter check, profile, extraction
+  strong: anthropic/claude-sonnet-5-5   # character merge, storylines, trailer
+temperature:
+  default: 1   # the Claude 5.5 models accept only temperature 1
+  trailer: 1
+concurrency: 6
+chunk_tokens: 8000
+prompt_versions:            # one version per prompt; render_prompt loads {name}_{version}.md
+  front_matter: v1
+  profile: v1
+  extract: v1
+  merge: v1
+  storylines: v1
+  trailer: v1
+```
+
+Because the Claude 5.5 models only accept temperature 1, pipeline results are not fully deterministic across runs.
+
+- API keys only in `.env` (`ANTHROPIC_API_KEY`, optionally `GEMINI_API_KEY`, `OPENAI_API_KEY`). Never sent to the frontend, never logged.
+- Use JSON / structured output where the provider supports it. Always validate with pydantic.
+- Log every call to `logs/calls.jsonl`: stage, model, input tokens, output tokens, cost in USD, seconds. Never log book text.
+- Prompts live in `backend/prompts/*.md` with the version in the file name. No large prompts inline in Python.
+
+## 5. Data model
+
+### Segment (as returned by extraction, before merge)
+
+```json
+{
+  "local_id": "c07-03",
+  "start": "P0412.S3",
+  "end": "P0412.S5",
+  "parent_local_id": "c07-02",
+  "continues_previous": false,
+  "narrative_mode": "scene",
+  "kind": "flashback",
+  "time_frame": "past",
+  "location": "the cupboard under the stairs",
+  "title": "Short title",
+  "summary": "One sentence.",
+  "characters": [
+    {"name": "Harry", "aliases_seen": ["the boy"], "type": "character", "presence": "on_scene", "role": "main", "emotion": "sadness"}
+  ],
+  "emotional_level": {"intensity": 6, "valence": -3, "dominant_emotion": "sadness"},
+  "reader_feeling": {"primary": "sadness", "secondary": "anger", "why": "One short sentence."},
+  "evidence_quote": "Verbatim, under 20 words",
+  "storyline_hint": "Harry's life with the Dursleys",
+  "confidence": 0.8
+}
+```
+
+### book.json (final)
+
+```
+{
+  meta: {title, author, language, word_count, chapters: [{index, title, first_sentence_id}]},
+  profile: {profile, genre, pov, confidence, overridden: bool},
+  characters: [{id, name, aliases, type, description, segment_count}],
+  segments: [{id, ...segment fields with global character ids, parent_id, position_start, position_end (0 to 1 by word offset), storyline_id, secondary_storyline_id}],
+  storylines: [{id, name, description, segment_ids}],
+  arc: [{segment_id, position, intensity, valence}],
+  trailer: {...section 6},
+  stats: {segments, nested_segments, failed_chunks, quote_match_rate, tokens_in, tokens_out, cost_usd, seconds_by_stage},
+  versions: {prompt_versions, models}
+}
+```
+
+Also keep `sentences.json` (ID to text and chapter) next to it for highlighting.
+
+## 6. Trailer
+
+Selection in code, not by the model:
+- Fiction, memoir, play, collection: ignore the last 15% of the book (no spoilers). Pick 1 calm establishing segment, 2 to 3 rising segments, and the 1 to 2 highest-intensity segments, mostly from the largest storyline plus one other. Prefer `narrative_mode: scene`. Make sure the 2 to 3 most frequent characters appear.
+- Expository: the most intense anecdote as the hook, the central conflict or idea, 2 to 3 key lessons.
+
+Generation (strong model): input is meta, profile, main characters, storylines and the selected segments (summary, scores, quote), not the full text.
+- Fiction structure: 0 to 5s hook, 5 to 20s build, 20 to 27s fast montage at the peak, 27 to 30s title card.
+- Expository structure: 0 to 5s provocative question, 5 to 15s the story, 15 to 25s key ideas, 25 to 30s promise and title card.
+- Describe visuals from the book's text only, never from a film adaptation.
+
+Output: `{logline, shots: [{timecode_start, timecode_end, visual, voiceover, music_sfx, on_screen_text, source_segment_id, video_prompt}]}`.
+
+Checks in code: 6 to 10 shots, 70 to 80 words of voiceover in total, shots cover 0 to 30s with no gaps. If a check fails, regenerate once.
+
+## 7. API (FastAPI)
+
+| Endpoint | Does |
+| --- | --- |
+| `POST /books` | Upload; returns `book_id` (sha256). Cached books return immediately. |
+| `GET /books/{id}/status` | `{stage, progress, message}`; stages: ingesting, profiling, extracting n/N, merging, storylines, trailer, done, error |
+| `GET /books/{id}` | Full `book.json` |
+| `GET /books/{id}/text?from=&to=` | Sentences for a range plus one paragraph of context each side |
+| `PUT /books/{id}/profile` | Override the profile and re-run from extraction |
+| `POST /books/{id}/trailer` | Regenerate the trailer only |
+| `GET /books` | List cached books (for the demo picker) |
+
+Background tasks with an in-memory job table. CORS for the Vite dev server.
+
+## 8. Frontend (React + Vite + TypeScript + Tailwind + Recharts)
+
+One page:
+1. **Header**: upload drop zone, cached-book picker, progress bar by stage, then a badge with the detected profile (click to change).
+2. **Storyline swimlanes (hero view)**: x = position in the book (0 to 100%), one lane per storyline, each segment a block colored by `reader_feeling.primary`, opacity by `intensity`. Nested segments (flashbacks, letters) drawn as a thinner hatched block inside or above their parent. Chapter ticks on top. Hover: title + scores. Click: opens the context panel.
+3. **Emotional arc** under the lanes, same x axis: line of `valence`, dots sized by `intensity`, colored by reader feeling; filter by storyline; shared hover with the lanes.
+4. **Context panel** (right side): title, kind, narrative mode, time frame, location; emotional level (intensity bar, valence, dominant emotion); characters with presence badges and their own emotion; reader feeling with the "why"; evidence quote; the original text with the segment's sentences highlighted; links to parent and nested segments; previous / next.
+5. **Trailer view** (bottom): logline and shot cards with timecodes, voiceover, visual, music, video prompt; click a shot to open its source segment.
+6. Legend: the 12 emotion colors.
+
+Labels follow the profile table in 2.6. Empty and error states: DRM error, unsupported file, failed chunks shown as gaps.
+
+## 9. Repo layout
+
+```
+backend/
+  ingest/        epub.py, txt.py, chapters.py, cleanup.py
+  pipeline/      profile.py, sentences.py, chunk.py, extract.py, validate.py, merge.py, storylines.py, trailer.py, run.py
+  prompts/       front_matter_v1.md, profile_v1.md, extract_v1.md, merge_v1.md, storylines_v1.md, trailer_v1.md
+  schemas.py     pydantic models
+  llm.py         LiteLLM wrapper: retries, JSON validation, cost logging
+  api.py         FastAPI app
+  cli.py         command line entry points
+  cache/
+  tests/
+frontend/
+  src/components/  Upload, ProfileBadge, Swimlanes, ArcChart, ContextPanel, Trailer, Legend
+books/           test books (added by the user)
+logs/
+config.yaml
+.env.example
+```
+
+## 10. Engineering rules
+
+- Python 3.11+, type hints, pydantic for every data structure crossing a boundary.
+- Small modules, one responsibility each. No speculative abstractions.
+- Every phase ends with tests passing and a short written report: what was built, how it was verified, open issues.
+- Use the cheapest sufficient test input: run LLM stages on a short story first, never on a full novel while debugging.
+- Never log or print full book text. Quotes in output stay under 20 words.
+- Do not add features outside this file. If something is unclear, stop and ask.

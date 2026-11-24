@@ -1,0 +1,18 @@
+models:
+  cheap: anthropic/claude-haiku-5-5     # front-matter check, profile, extraction
+  strong: anthropic/claude-sonnet-5-5   # character merge, storylines, trailer
+# The Claude 5.5 models accept only temperature 1 and reject other values, so
+# temperatures are set to 1 and results are not fully deterministic. llm.py
+# drops the parameter entirely for models that do not support it.
+temperature:
+  default: 1
+  trailer: 1
+concurrency: 6
+chunk_tokens: 8000
+prompt_versions:
+  front_matter: v1
+  profile: v1
+  extract: v1
+  merge: v1
+  storylines: v1
+  trailer: v1
