@@ -1,8 +1,16 @@
-"""Code checks of section 3.6: IDs, nesting, overlaps, quotes, chunk joining."""
+"""Code checks of section 3.6: IDs, nesting, overlaps, quotes, chunk joining,
+the small-sibling merge safety net, and narrative frame building."""
 
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.sentences import number_sentences
-from backend.pipeline.validate import Index, mostly_match, validate_and_join, validate_chunk
+from backend.pipeline.validate import (
+    Index,
+    build_frames,
+    merge_small_siblings,
+    mostly_match,
+    validate_and_join,
+    validate_chunk,
+)
 from backend.schemas import (
     ChunkExtraction,
     EmotionalLevel,
@@ -180,6 +188,138 @@ def test_continuation_without_matching_characters_stays_separate():
     tops = [s for s in result.segments if s.parent_id is None]
     assert len(tops) == 2
     assert tops[1].continues_previous  # left marked, not silently merged
+
+
+def test_small_adjacent_same_context_siblings_merge():
+    kept, _ = validate(
+        seg("a", 1, 3, characters=on_scene("Anna"), location="the kitchen"),
+        seg("b", 4, 6, characters=on_scene("Anna"), location="the kitchen"),
+        seg("c", 7, 12, characters=on_scene("Anna"), location="the garden"),
+    )
+    merged = merge_small_siblings(Index(BOOK), kept)
+    assert [(s.start, s.end) for s in merged] == [
+        ("P0001.S1", "P0006.S1"),
+        ("P0007.S1", "P0012.S1"),  # different location: not merged
+    ]
+    assert merged[0].joined_from  # remembers the absorbed sibling
+
+
+def test_merge_requires_same_context():
+    index = Index(BOOK)
+    kitchen = dict(characters=on_scene("Anna"), location="the kitchen")
+    jump, _ = validate(
+        seg("a", 1, 3, **kitchen),
+        seg("b", 4, 6, time_frame="past", kind="flashback", **kitchen),
+    )
+    assert len(merge_small_siblings(index, jump)) == 2  # time jump
+    people, _ = validate(
+        seg("a", 1, 3, **kitchen),
+        seg("b", 4, 6, characters=on_scene("Zoya"), location="the kitchen"),
+    )
+    assert len(merge_small_siblings(index, people)) == 2  # different people on scene
+    teller, _ = validate(
+        seg("a", 1, 3, **kitchen),
+        seg("b", 4, 6, narrator="Victor", narrative_level=1, **kitchen),
+    )
+    assert len(merge_small_siblings(index, teller)) == 2  # different narrator
+
+
+def test_two_large_siblings_stay_separate():
+    book = number_sentences(
+        [Section(title=None, paragraphs=["big " * 130 + "stone.", "big " * 130 + "stone."])],
+        chapters=False,
+    )
+    chunk = make_chunks(book, chunk_tokens=100_000)[0]
+    extraction = ChunkExtraction(
+        segments=[seg("a", 1, 1, evidence_quote="big big"), seg("b", 2, 2, evidence_quote="big big")]
+    )
+    kept, _ = validate_chunk(Index(book), chunk, extraction)
+    assert len(merge_small_siblings(Index(book), kept)) == 2  # both over the word limit
+
+
+def test_merge_reparents_the_absorbed_siblings_children():
+    kept, _ = validate(
+        seg("a", 1, 4),
+        seg("b", 5, 12),
+        seg("c", 6, 7, parent_local_id="b", kind="flashback", time_frame="past"),
+    )
+    merged = merge_small_siblings(Index(BOOK), kept)
+    tops = [s for s in merged if s.parent_id is None]
+    assert len(tops) == 1
+    child = next(s for s in merged if s.kind == "flashback")
+    assert child.parent_id == tops[0].id
+
+
+def test_frames_group_consecutive_told_story_segments():
+    kept, _ = validate(
+        seg("w1", 1, 2, narrator="Walton", characters=on_scene("Walton")),
+        seg("v1", 3, 4, narrator="Victor", narrative_level=1, characters=on_scene("Victor")),
+        seg("v2", 5, 6, narrator="Victor", narrative_level=1, characters=on_scene("Elizabeth")),
+        seg("m1", 7, 8, narrator="the creature", narrative_level=2, characters=on_scene("the creature")),
+        seg("v3", 9, 10, narrator="Victor", narrative_level=1, characters=on_scene("Henry")),
+        seg("w2", 11, 12, narrator="Walton", characters=on_scene("Margaret")),
+    )
+    framed = build_frames(kept)
+    frames = [s for s in framed if s.synthetic]
+    assert [(f.id, f.narrator, f.narrative_level) for f in frames] == [
+        ("f01", "Victor", 1),
+        ("f02", "the creature", 2),
+    ]
+    outer, inner = frames
+    assert inner.parent_id == outer.id
+    by_title = {s.title: s for s in framed}
+    assert by_title["Segment v1"].parent_id == outer.id
+    assert by_title["Segment m1"].parent_id == inner.id
+    assert by_title["Segment v3"].parent_id == outer.id  # the outer tale resumes
+    assert by_title["Segment w1"].parent_id is None and by_title["Segment w2"].parent_id is None
+    assert (outer.start, outer.end) == ("P0003.S1", "P0010.S1")
+    assert outer.kind == "story_within_story" and outer.time_frame == "past"
+
+
+def test_frames_survive_narrator_label_drift():
+    """Alias labels, a generic "Narrator", and a mislabelled level-0 stretch all
+    stay inside the one open frame; only an unrelated level-0 narrator closes it."""
+    kept, _ = validate(
+        seg("w1", 1, 2, narrator="Robert Walton", characters=on_scene("Walton")),
+        seg("v1", 3, 4, narrator="Victor", narrative_level=1, characters=on_scene("A")),
+        seg("v2", 5, 6, narrator="Victor Frankenstein", narrative_level=1, characters=on_scene("B")),
+        seg("v3", 7, 8, narrator="Frankenstein", narrative_level=0, characters=on_scene("C")),
+        seg("v4", 9, 10, narrator="Narrator", narrative_level=1, characters=on_scene("D")),
+        seg("w2", 11, 12, narrator="Walton", characters=on_scene("E")),
+    )
+    framed = build_frames(kept)
+    frames = [s for s in framed if s.synthetic]
+    assert len(frames) == 1
+    frame = frames[0]
+    assert frame.narrator == "Victor Frankenstein"  # the fullest alias wins
+    by_title = {s.title: s for s in framed}
+    for title in ("Segment v1", "Segment v2", "Segment v3", "Segment v4"):
+        assert by_title[title].parent_id == frame.id
+        assert by_title[title].narrative_level == 1  # repaired to the frame's level
+    assert by_title["Segment w2"].parent_id is None
+
+
+def test_level_zero_closes_open_frames():
+    kept, _ = validate(
+        seg("v1", 1, 4, narrator="Victor", narrative_level=1, characters=on_scene("A")),
+        seg("w", 5, 8, narrator="Walton", characters=on_scene("B")),
+        seg("v2", 9, 12, narrator="Victor", narrative_level=1, characters=on_scene("C")),
+    )
+    frames = [s for s in build_frames(kept) if s.synthetic]
+    assert len(frames) == 2  # the level-0 interruption splits the tale in two
+
+
+def test_synthetic_frames_do_not_affect_the_quote_match_rate():
+    book, chunks = make_two_chunk_book()
+    _, extractions = two_chunk_extractions(book, chunks[:2], continues=False)
+    for chunk_id, extraction in extractions.items():
+        for raw in extraction.segments:
+            raw.narrator = "Victor"
+            raw.narrative_level = 1
+    extractions.update({c.id: ChunkExtraction(segments=[]) for c in chunks[2:]})
+    result = validate_and_join(book, chunks, extractions)
+    assert any(s.synthetic for s in result.segments)
+    assert result.quote_match_rate == 1.0
 
 
 def test_failed_chunk_blocks_the_join_and_is_reported():

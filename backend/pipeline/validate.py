@@ -7,6 +7,11 @@ module runs the code checks on what came back:
 - evidence quote found in the segment's text (fuzzy); if not, lower confidence
 - segments with `continues_previous` join the previous chunk's last open
   segment when characters and location mostly match
+- adjacent small top-level siblings with the same context are merged (the
+  safety net against over-splitting)
+- consecutive top-level segments with the same narrator at narrative_level >= 1
+  become children of one synthetic frame segment, so a story told across many
+  chunks (Victor's tale in Frankenstein) comes out as one nested frame
 
 Broken pieces are repaired when cheap (clamp, detach, trim) and dropped
 otherwise; drops are counted, never fatal.
@@ -24,11 +29,13 @@ from backend.schemas import (
     MAX_SEGMENT_DEPTH,
     NumberedBook,
     Segment,
+    SegmentCharacter,
 )
 
 QUOTE_PENALTY = 0.3  # confidence lost when the evidence quote is not found
 QUOTE_MATCH = 85  # rapidfuzz partial_ratio score needed to accept the quote
 CHARACTER_OVERLAP = 0.5  # share of shared names needed to join across chunks
+MERGE_MAX_WORDS = 120  # adjacent same-context siblings merge when one is smaller
 
 
 class Index:
@@ -73,12 +80,15 @@ def validate_and_join(
         _join_boundary(index, segments, kept)
         segments.extend(kept)
         dropped += lost
-    found = sum(1 for s in segments if s.quote_found)
+    segments = merge_small_siblings(index, segments)
+    segments = build_frames(segments)
+    real = [s for s in segments if not s.synthetic]
+    found = sum(1 for s in real if s.quote_found)
     return BookExtraction(
         segments=segments,
         failed_chunks=failed,
         dropped_segments=dropped,
-        quote_match_rate=round(found / len(segments), 3) if segments else 1.0,
+        quote_match_rate=round(found / len(real), 3) if real else 1.0,
     )
 
 
@@ -174,6 +184,8 @@ def _build(index: Index, chunk: Chunk, row: dict, ids: dict[str, str]) -> Segmen
         narrative_mode=raw.narrative_mode,
         kind=raw.kind,
         time_frame=raw.time_frame,
+        narrator=raw.narrator,
+        narrative_level=raw.narrative_level,
         location=raw.location,
         title=raw.title,
         summary=raw.summary,
@@ -256,6 +268,8 @@ def join_continuation(previous: Segment, continuation: Segment) -> Segment:
 
 def mostly_match(a: Segment, b: Segment) -> bool:
     """Characters and location similar enough to be the same ongoing context."""
+    if _normalize(a.narrator) != _normalize(b.narrator) or a.narrative_level != b.narrative_level:
+        return False
     names_a, names_b = _names(a), _names(b)
     if names_a and names_b:
         overlap = len(names_a & names_b) / min(len(names_a), len(names_b))
@@ -273,3 +287,191 @@ def _names(segment: Segment) -> set[str]:
         for c in segment.characters
         if c.presence == "on_scene" and _normalize(c.name) not in ("", "narrator")
     }
+
+
+# ---------- safety net: merge over-split siblings ----------
+
+
+def merge_small_siblings(index: Index, segments: list[Segment]) -> list[Segment]:
+    """Merge adjacent top-level siblings that clearly show one ongoing context:
+    same location, same on_scene characters, same narrator and kind, no time
+    jump — when either of the two is under MERGE_MAX_WORDS words."""
+    result: list[Segment] = []
+    alias: dict[str, str] = {}  # absorbed segment id -> surviving id
+    last_top: int | None = None  # index into result of the last top-level segment
+    for segment in segments:
+        if segment.parent_id is not None:
+            result.append(segment)
+            continue
+        if last_top is not None and _mergeable(index, result[last_top], segment):
+            merged = join_continuation(result[last_top], segment)
+            alias[segment.id] = merged.id
+            result[last_top] = merged
+            continue
+        result.append(segment)
+        last_top = len(result) - 1
+    if alias:
+        result = [
+            s.model_copy(update={"parent_id": alias[s.parent_id]}) if s.parent_id in alias else s
+            for s in result
+        ]
+    return result
+
+
+def _mergeable(index: Index, a: Segment, b: Segment) -> bool:
+    if index.position[b.start] != index.position[a.end] + 1:
+        return False  # not adjacent (a failed chunk or a reordered piece between them)
+    if _normalize(a.narrator) != _normalize(b.narrator) or a.narrative_level != b.narrative_level:
+        return False
+    if a.kind != b.kind or a.time_frame != b.time_frame:
+        return False
+    if _normalize(a.location or "") != _normalize(b.location or ""):
+        return False
+    if _names(a) != _names(b):
+        return False
+    return _word_count(index, a) < MERGE_MAX_WORDS or _word_count(index, b) < MERGE_MAX_WORDS
+
+
+def _word_count(index: Index, segment: Segment) -> int:
+    start, end = index.position[segment.start], index.position[segment.end]
+    return index.words_before[end + 1] - index.words_before[start]
+
+
+# ---------- narrative frames ----------
+
+GENERIC_NARRATORS = {"narrator", "the narrator", "omniscient", "unknown", "unnamed"}
+NAME_STOPWORDS = {"the", "a", "mr", "mrs", "miss", "dr", "sir", "lady", "lord", "old", "young"}
+MAX_FRAME_LEVEL = 2
+
+
+def build_frames(segments: list[Segment]) -> list[Segment]:
+    """Group consecutive top-level segments told by the same teller at
+    narrative_level >= 1 under one synthetic frame segment (kind
+    story_within_story), so a story told across many chunks comes out as one
+    nested frame: Walton's letters contain Victor's tale contain the creature's.
+
+    The extractor labels one teller inconsistently across parallel chunks
+    ("Victor", "Frankenstein", "Victor Frankenstein", "Narrator"), and
+    sometimes flips the level, so the grouping leans on code-side repairs:
+    narrator names are alias-clustered book-wide by shared name tokens, a
+    generic "Narrator" continues whatever frame is open, a level-0 segment
+    whose narrator matches an open frame is absorbed into it, and a new teller
+    starting while a frame is open nests inside that frame. A level-0 segment
+    by an unrelated narrator closes every open frame."""
+    cluster = _narrator_clusters(segments)
+    out: list[Segment | dict] = []
+    stack: list[dict] = []  # open frames, outermost first
+    count = 0
+
+    def attach(frame: dict, segment: Segment) -> None:
+        if not _is_generic(segment.narrator) and len(segment.narrator) > len(frame["display"]):
+            frame["display"] = segment.narrator  # prefer the fullest name seen
+        child = segment.model_copy(
+            update={"parent_id": frame["id"], "narrative_level": frame["level"]}
+        )
+        frame["children"].append(child)
+        out.append(child)
+
+    for segment in segments:
+        if segment.parent_id is not None:
+            out.append(segment)
+            continue
+        name = _normalize(segment.narrator)
+        if _is_generic(segment.narrator):
+            # An unnamed teller continues whatever is being told right now.
+            if stack:
+                attach(stack[-1], segment)
+            else:
+                out.append(segment)
+            continue
+        home = next((f for f in reversed(stack) if cluster.get(name) == f["cluster"]), None)
+        if home is not None:  # same teller, whatever the labelled level says
+            del stack[stack.index(home) + 1 :]
+            attach(home, segment)
+            continue
+        if segment.narrative_level == 0:
+            stack.clear()
+            out.append(segment)
+            continue
+        # A new teller begins while another story may be open: nest inside it.
+        count += 1
+        level = min(stack[-1]["level"] + 1, MAX_FRAME_LEVEL) if stack else min(
+            max(segment.narrative_level, 1), MAX_FRAME_LEVEL
+        )
+        frame = {
+            "id": f"f{count:02d}",
+            "cluster": cluster.get(name),
+            "display": segment.narrator,
+            "level": level,
+            "parent_id": stack[-1]["id"] if stack else None,
+            "children": [],
+        }
+        out.append(frame)
+        stack.append(frame)
+        attach(frame, segment)
+    return [_frame_segment(item) if isinstance(item, dict) else item for item in out]
+
+
+def _is_generic(narrator: str) -> bool:
+    return _normalize(narrator) in GENERIC_NARRATORS
+
+
+def _name_tokens(name: str) -> set[str]:
+    return {t for t in _normalize(name).split() if t not in NAME_STOPWORDS}
+
+
+def _narrator_clusters(segments: list[Segment]) -> dict[str, int]:
+    """Map each non-generic narrator name to an alias-cluster id. Names sharing
+    a token are one teller; "Victor Frankenstein" bridges "Victor" and
+    "Frankenstein"."""
+    names = [
+        _normalize(s.narrator) for s in segments if s.narrator and not _is_generic(s.narrator)
+    ]
+    names = list(dict.fromkeys(names))
+    parent = list(range(len(names)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    tokens = [_name_tokens(name) or {name} for name in names]
+    by_token: dict[str, int] = {}
+    for i, token_set in enumerate(tokens):
+        for token in token_set:
+            if token in by_token:
+                parent[find(i)] = find(by_token[token])
+            else:
+                by_token[token] = i
+    return {name: find(i) for i, name in enumerate(names)}
+
+
+def _frame_segment(frame: dict) -> Segment:
+    children: list[Segment] = frame["children"]
+    strongest = max(children, key=lambda s: s.emotional_level.intensity)
+    return Segment(
+        id=frame["id"],
+        chunk_id=children[0].chunk_id,
+        start=children[0].start,
+        end=children[-1].end,
+        position_start=children[0].position_start,
+        position_end=children[-1].position_end,
+        parent_id=frame["parent_id"],
+        narrative_mode="scene",
+        kind="story_within_story",
+        time_frame="past",
+        narrator=frame["display"],
+        narrative_level=frame["level"],
+        synthetic=True,
+        location=None,
+        title=f"{frame['display']}'s tale",
+        summary=f"A continuous stretch of the book narrated by {frame['display']}.",
+        characters=[
+            SegmentCharacter(name=frame["display"], type="narrator", presence="on_scene", role="main")
+        ],
+        emotional_level=strongest.emotional_level,
+        reader_feeling=strongest.reader_feeling,
+        evidence_quote="",
+        confidence=round(min(c.confidence for c in children), 2),
+    )

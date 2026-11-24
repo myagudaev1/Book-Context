@@ -12,7 +12,7 @@ chunk_tokens: 8000
 prompt_versions:
   front_matter: v1
   profile: v1
-  extract: v1
+  extract: v2
   merge: v1
   storylines: v1
   trailer: v1

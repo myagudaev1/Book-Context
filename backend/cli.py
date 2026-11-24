@@ -133,9 +133,13 @@ async def _review(path: Path) -> None:
 
 
 def _pick_for_review(segments: list[Segment]) -> list[Segment]:
-    """Up to REVIEW_NESTED nested segments, the rest top-level, spread across the book."""
-    nested = [s for s in segments if s.parent_id][:REVIEW_NESTED]
-    top = [s for s in segments if not s.parent_id]
+    """Up to REVIEW_NESTED nested segments, the rest top-level, spread across the book.
+    Synthetic frames are shown in the frame tree, not here; their children count
+    as top-level for the spread."""
+    frames = {s.id for s in segments if s.synthetic}
+    real = [s for s in segments if not s.synthetic]
+    nested = [s for s in real if s.parent_id and s.parent_id not in frames][:REVIEW_NESTED]
+    top = [s for s in real if not s.parent_id or s.parent_id in frames]
     want = max(0, REVIEW_TOTAL - len(nested))
     if len(top) <= want:
         spread = top
@@ -155,14 +159,53 @@ def _review_markdown(
     lines = [
         f"# Segment review: {data['title']}",
         "",
-        f"Profile: {data['profile']}. {len(segments)} segments, "
-        f"{sum(1 for s in segments if s.parent_id)} nested, "
+        f"Profile: {data['profile']}. {len(segments)} segments "
+        f"({sum(1 for s in segments if s.synthetic)} synthetic frames), "
+        f"{sum(1 for s in segments if s.parent_id and not (by_id.get(s.parent_id) and by_id[s.parent_id].synthetic))} nested, "
         f"quote match rate {data['quote_match_rate']:.0%}, "
         f"failed chunks: {', '.join(data['failed_chunks']) or 'none'}.",
         "",
-        f"Showing {len(picked)} segments spread across the book. The original text below "
-        "is for this local review only.",
+        f"Showing all segments in brief, then {len(picked)} in detail. The original text "
+        "below is for this local review only.",
     ]
+
+    def words(segment: Segment) -> int:
+        return sum(
+            len(sentences[sid]["text"].split())
+            for sid in ordered_ids[position[segment.start] : position[segment.end] + 1]
+        )
+
+    frames = [s for s in segments if s.synthetic]
+    if frames:
+        lines += ["", "## Frame tree", ""]
+        level0 = [s for s in segments if not s.parent_id and not s.synthetic]
+        tellers = ", ".join(dict.fromkeys(s.narrator for s in level0)) or "—"
+        lines.append(
+            f"- Level 0 ({tellers}): {sum(words(s) for s in level0):,} words "
+            f"in {len(level0)} segments"
+        )
+        children_of = {f.id: [s for s in segments if s.parent_id == f.id] for f in frames}
+
+        def tree(parent_id: str | None, indent: str) -> None:
+            for frame in (f for f in frames if f.parent_id == parent_id):
+                own = [s for s in children_of[frame.id] if not s.synthetic]
+                lines.append(
+                    f"{indent}- {frame.id} {frame.title} (level {frame.narrative_level}): "
+                    f"{words(frame):,} words, {len(own)} segments"
+                )
+                tree(frame.id, indent + "  ")
+
+        tree(None, "")
+
+    lines += ["", "## All segments", "", "| id | words | kind | narrator | lvl | title |", "|---|---|---|---|---|---|"]
+    for segment in segments:
+        marker = "&nbsp;&nbsp;↳ " if segment.parent_id else ""
+        name = ("**" + segment.id + "**") if segment.synthetic else segment.id
+        lines.append(
+            f"| {name} | {words(segment):,} | {segment.kind} | {segment.narrator} "
+            f"| {segment.narrative_level} | {marker}{segment.title} |"
+        )
+
     for segment in picked:
         parent = by_id.get(segment.parent_id) if segment.parent_id else None
         characters = ", ".join(
@@ -181,6 +224,7 @@ def _review_markdown(
             f"- **Range**: {segment.start} – {segment.end}"
             + (f" (joined from {', '.join(segment.joined_from)})" if segment.joined_from else ""),
             f"- **Kind / mode / time**: {segment.kind} / {segment.narrative_mode} / {segment.time_frame}",
+            f"- **Narrator**: {segment.narrator} (level {segment.narrative_level})",
             f"- **Parent**: {parent.id + ' — ' + parent.title if parent else 'none'}",
             f"- **Location**: {segment.location or '—'}",
             f"- **Characters**: {characters}",
@@ -200,7 +244,9 @@ def _review_markdown(
 
 def _report_extraction(extraction: BookExtraction) -> None:
     segments = extraction.segments
+    frames = sum(1 for s in segments if s.synthetic)
     print(f"segments:     {len(segments)}   nested: {extraction.nested_count}"
+          f"   frames: {frames}"
           f"   joined across chunks: {sum(len(s.joined_from) for s in segments)}")
     print(f"validation:   dropped {extraction.dropped_segments}, failed chunks: "
           f"{', '.join(extraction.failed_chunks) or 'none'}, quote match rate: "

@@ -202,6 +202,8 @@ class ExtractedSegment(BaseModel):
     narrative_mode: NarrativeMode
     kind: SegmentKind
     time_frame: TimeFrame = "present"
+    narrator: str = Field(default="omniscient", min_length=1, max_length=80)
+    narrative_level: int = Field(default=0, ge=0, le=2)
     location: str | None = Field(default=None, max_length=120)
     title: str = Field(max_length=120)
     summary: str = Field(max_length=400)
@@ -233,6 +235,9 @@ class Segment(BaseModel):
     narrative_mode: NarrativeMode
     kind: SegmentKind
     time_frame: TimeFrame
+    narrator: str = "omniscient"
+    narrative_level: int = Field(default=0, ge=0, le=2)
+    synthetic: bool = False  # built by code (a frame container), not extracted
     location: str | None = None
     title: str
     summary: str
@@ -257,7 +262,9 @@ class BookExtraction(BaseModel):
 
     @property
     def nested_count(self) -> int:
-        return sum(1 for segment in self.segments if segment.parent_id)
+        """Segments nested inside a real extracted segment (frame children excluded)."""
+        frames = {s.id for s in self.segments if s.synthetic}
+        return sum(1 for s in self.segments if s.parent_id and s.parent_id not in frames)
 
 
 class Chunk(BaseModel):
