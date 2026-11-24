@@ -64,3 +64,18 @@ curl -s "localhost:8000/books/76e0…/text?from=P0004.S2&to=P0006.S2"
 .venv/bin/python -m backend.cli revalidate                           # re-check cached books, no model calls
 .venv/bin/python -m pytest                                           # all model calls are mocked
 ```
+
+## Running the frontend
+
+Requirements: Node 20+ and the backend running on port 8000.
+
+```bash
+cd frontend
+npm install
+npm run dev        # http://localhost:5173
+npm run build      # type-check and production build
+```
+
+The API base URL comes from `VITE_API_URL` (default `http://localhost:8000`);
+copy `frontend/.env.example` to `frontend/.env.local` to change it. The page
+keeps the open book in the URL (`#book=<id>`), so a reload returns to it.
