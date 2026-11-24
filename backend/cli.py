@@ -3,6 +3,7 @@
     python -m backend.cli ingest <file> [--no-llm]
     python -m backend.cli extract <file>
     python -m backend.cli review <file>
+    python -m backend.cli run <file>
 
 `ingest` runs ingest -> profile -> sentence numbering -> chunking and prints the
 stats; `--no-llm` skips the two LLM stages (matter check and profile) for
@@ -11,7 +12,9 @@ validation, prints segment stats and writes backend/cache/<id>_segments.json
 (plus <id>_sentences.json for highlighting). `review` writes
 reports/<book>_segments_review.md with sample segments and their full original
 text — the review file is the one deliberate exception to the no-book-text rule
-and is git-ignored. Terminal output never contains book text.
+and is git-ignored. `run` runs the full pipeline (or loads the cached
+book.json) and prints stats, storylines, top characters and the trailer
+script. Terminal output never contains book text.
 """
 
 import argparse
@@ -19,17 +22,21 @@ import asyncio
 import json
 import re
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
 from backend.config import ROOT
+from backend.llm import LLMError
 from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
+from backend.pipeline.run import PipelineError, run_book
+from backend.pipeline.trailer import voiceover_words
 from backend.pipeline.sentences import number_sentences, sentence_key
 from backend.pipeline.validate import validate_and_join
-from backend.schemas import BookExtraction, IngestResult, Profile, Segment
+from backend.schemas import Book, BookExtraction, IngestResult, Profile, Segment
 
 CACHE_DIR = ROOT / "backend" / "cache"
 REPORTS_DIR = ROOT / "reports"
@@ -47,15 +54,19 @@ def main(argv: list[str] | None = None) -> int:
     extract.add_argument("file", type=Path)
     review = commands.add_parser("review", help="write a human review file of sample segments")
     review.add_argument("file", type=Path)
+    run = commands.add_parser("run", help="run the full pipeline and print the results")
+    run.add_argument("file", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "ingest":
             asyncio.run(_ingest(args.file, use_llm=not args.no_llm))
         elif args.command == "extract":
             asyncio.run(_extract(args.file))
-        else:
+        elif args.command == "review":
             asyncio.run(_review(args.file))
-    except IngestError as err:
+        else:
+            asyncio.run(_run(args.file))
+    except (IngestError, PipelineError, LLMError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
     return 0
@@ -242,6 +253,63 @@ def _review_markdown(
             "> " + text,
         ]
     return "\n".join(lines) + "\n"
+
+
+async def _run(path: Path) -> None:
+    last = {"line": ""}
+
+    def progress(stage: str, fraction: float, message: str) -> None:
+        line = f"stage:        {stage:<11} {message}"
+        end = "\n" if stage != "extracting" or fraction >= 1 else ""
+        if line != last["line"]:
+            print("\r" + line.ljust(60), end=end, flush=True)
+            last["line"] = line
+
+    started = time.perf_counter()
+    book = await run_book(path, progress)
+    print()
+    print_book(book, time.perf_counter() - started)
+
+
+def print_book(book: Book, wall_seconds: float) -> None:
+    stats = book.stats
+    frames = sum(1 for s in book.segments if s.synthetic)
+    print(f"title:        {book.meta.title}" + (f" — {book.meta.author}" if book.meta.author else ""))
+    print(f"profile:      {book.profile.profile}   genre: {book.profile.genre}   "
+          f"words: {book.meta.word_count:,}   chapters: {len(book.meta.chapters)}")
+    print(f"segments:     {stats.segments} ({frames} frames)   nested: {stats.nested_segments}   "
+          f"failed chunks: {', '.join(stats.failed_chunks) or 'none'}   "
+          f"quote match: {stats.quote_match_rate:.0%}")
+    print(f"usage:        {stats.tokens_in:,} tokens in, {stats.tokens_out:,} out, "
+          f"${stats.cost_usd:.4f}")
+    stages = ", ".join(f"{name} {secs:.0f}s" for name, secs in stats.seconds_by_stage.items())
+    print(f"time:         {sum(stats.seconds_by_stage.values()):.0f}s pipeline ({stages}); "
+          f"this command {wall_seconds:.0f}s")
+
+    print(f"\nStorylines ({len(book.storylines)}):")
+    for st in book.storylines:
+        print(f"  {st.id}  {st.name} — {len(st.segment_ids)} segments")
+    print("\nTop characters:")
+    for c in book.characters[:10]:
+        print(f"  {c.id}  {c.name} ({c.type}) — {c.segment_count} segments"
+              + (f" — {c.description}" if c.description else ""))
+
+    trailer = book.trailer
+    position = {s.id: s.position_end for s in book.segments}
+    print(f"\nTrailer: {trailer.logline}")
+    for shot in trailer.shots:
+        source = shot.source_segment_id
+        where = f"{source}, ends at {position[source]:.0%}" if source in position else "no source"
+        print(f"\n  [{shot.timecode_start:4.1f}–{shot.timecode_end:4.1f}s]  ({where})")
+        print(f"    visual:  {shot.visual}")
+        if shot.voiceover:
+            print(f"    VO:      “{shot.voiceover}”")
+        if shot.on_screen_text:
+            print(f"    text:    {shot.on_screen_text}")
+        print(f"    sound:   {shot.music_sfx}")
+    words = voiceover_words(trailer)
+    print(f"\n  {len(trailer.shots)} shots, {words} voiceover words, "
+          f"checks: {'; '.join(trailer.problems) or 'all passed'}")
 
 
 def _report_extraction(extraction: BookExtraction) -> None:

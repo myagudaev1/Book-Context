@@ -1,7 +1,7 @@
 """Pydantic models for every data structure that crosses a module boundary.
 
-Phases 1 and 2: ingest, profile, sentence numbering, chunking and segment
-extraction. Storyline and trailer models are added in later phases.
+Phases 1 to 3: ingest, profile, sentence numbering, chunking, segment
+extraction, character merge, storylines, trailer and the final book.json.
 """
 
 from typing import Literal
@@ -280,3 +280,152 @@ class Chunk(BaseModel):
     split_paragraphs: list[str] = []
     oversize: bool = False  # holds a single sentence longer than the budget (cannot be cut)
     carry_over: CarryOver = CarryOver()
+
+
+# ---------- character merge (spec section 3.7) ----------
+
+
+class MergedCharacter(BaseModel):
+    """One global character as returned by the merge model."""
+
+    name: str = Field(min_length=1, max_length=80)
+    aliases: list[str] = []
+    type: CharacterType
+    description: str = Field(default="", max_length=400)
+    locals: list[str] = Field(description="keys of the local entries (L001, ...) that are this character")
+
+
+class MergeReply(BaseModel):
+    characters: list[MergedCharacter]
+
+
+class Character(BaseModel):
+    """A global character of book.json."""
+
+    id: str  # ch001, ordered by segment_count
+    name: str
+    aliases: list[str] = []
+    type: CharacterType
+    description: str = ""
+    segment_count: int = 0
+
+
+class SegmentCharacterRef(BaseModel):
+    """A character inside a final segment: global id plus the local facts."""
+
+    id: str  # global character id
+    name: str  # the name the segment used
+    presence: Presence
+    role: CharacterRole = "supporting"
+    emotion: Emotion | None = None
+
+
+# ---------- storylines (spec section 3.8) ----------
+
+
+class StorylineDraft(BaseModel):
+    key: str = Field(description="short key used in assignments, e.g. S1")
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=400)
+
+
+class StorylineAssignment(BaseModel):
+    segment_id: str
+    primary: str
+    secondary: str | None = None
+
+
+class StorylineReply(BaseModel):
+    storylines: list[StorylineDraft]
+    assignments: list[StorylineAssignment]
+
+
+class Storyline(BaseModel):
+    id: str  # st01, in order of first appearance
+    name: str
+    description: str = ""
+    segment_ids: list[str] = []  # segments with this storyline as primary, reading order
+
+
+# ---------- trailer (spec section 6) ----------
+
+
+class Shot(BaseModel):
+    timecode_start: float = Field(ge=0, le=30)
+    timecode_end: float = Field(ge=0, le=30)
+    visual: str
+    voiceover: str = ""
+    music_sfx: str = ""
+    on_screen_text: str = ""
+    source_segment_id: str | None = None
+    video_prompt: str
+
+
+class TrailerScript(BaseModel):
+    logline: str
+    shots: list[Shot]
+
+
+class Trailer(TrailerScript):
+    selected_segment_ids: list[str] = []  # chosen by code before generation
+    problems: list[str] = []  # checks still failing after the one regeneration
+
+
+# ---------- book.json (spec section 5) ----------
+
+
+class BookSegment(Segment):
+    characters: list[SegmentCharacterRef] = []  # type: ignore[assignment]
+    storyline_id: str | None = None
+    secondary_storyline_id: str | None = None
+
+
+class BookMeta(BaseModel):
+    title: str
+    author: str | None = None
+    language: str
+    word_count: int
+    chapters: list[Chapter] = []
+
+
+class BookProfile(BaseModel):
+    profile: ProfileName
+    genre: str
+    pov: Pov
+    confidence: float
+    overridden: bool = False
+
+
+class ArcPoint(BaseModel):
+    segment_id: str
+    position: float  # segment midpoint, 0 to 1
+    intensity: int
+    valence: int
+
+
+class BookStats(BaseModel):
+    segments: int
+    nested_segments: int
+    failed_chunks: list[str] = []
+    quote_match_rate: float
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    seconds_by_stage: dict[str, float] = {}
+
+
+class BookVersions(BaseModel):
+    prompt_versions: dict[str, str]
+    models: dict[str, str]
+
+
+class Book(BaseModel):
+    meta: BookMeta
+    profile: BookProfile
+    characters: list[Character]
+    segments: list[BookSegment]
+    storylines: list[Storyline]
+    arc: list[ArcPoint]
+    trailer: Trailer
+    stats: BookStats
+    versions: BookVersions

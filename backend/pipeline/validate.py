@@ -18,6 +18,7 @@ otherwise; drops are counted, never fatal.
 """
 
 import re
+from typing import Callable, TypeVar
 
 from rapidfuzz import fuzz
 
@@ -36,6 +37,8 @@ QUOTE_PENALTY = 0.3  # confidence lost when the evidence quote is not found
 QUOTE_MATCH = 85  # rapidfuzz partial_ratio score needed to accept the quote
 CHARACTER_OVERLAP = 0.5  # share of shared names needed to join across chunks
 MERGE_MAX_WORDS = 120  # adjacent same-context siblings merge when one is smaller
+
+S = TypeVar("S", bound=Segment)  # Segment or BookSegment: frame helpers keep the type
 
 
 class Index:
@@ -64,9 +67,15 @@ class Index:
 
 
 def validate_and_join(
-    book: NumberedBook, chunks: list[Chunk], extractions: dict[str, ChunkExtraction | None]
+    book: NumberedBook,
+    chunks: list[Chunk],
+    extractions: dict[str, ChunkExtraction | None],
+    frames: bool = True,
 ) -> BookExtraction:
-    """Run all code checks per chunk, then join segments across chunk borders."""
+    """Run all code checks per chunk, then join segments across chunk borders.
+    `frames=False` (expository books) skips narrative frame building: an
+    argument book has no stories told inside stories, and the extractor's
+    narrative levels there only mark the author's voice versus a foreword."""
     index = Index(book)
     segments: list[Segment] = []
     failed: list[str] = []
@@ -81,7 +90,8 @@ def validate_and_join(
         segments.extend(kept)
         dropped += lost
     segments = merge_small_siblings(index, segments)
-    segments = build_frames(segments)
+    if frames:
+        segments = build_frames(segments)
     real = [s for s in segments if not s.synthetic]
     found = sum(1 for s in real if s.quote_found)
     return BookExtraction(
@@ -424,7 +434,58 @@ def build_frames(segments: list[Segment]) -> list[Segment]:
     return _collapse_single_child_frames(built)
 
 
-def _collapse_single_child_frames(segments: list[Segment]) -> list[Segment]:
+def fold_frames(segments: list[S], teller: Callable[[S], str | None]) -> list[S]:
+    """Fold every frame into its parent frame when both are told by the same
+    character, as decided by `teller` (frame -> merged character id). Name
+    clustering in `build_frames` cannot see that "the dæmon" and "the
+    creature" are one teller; the character merge can. Folded frames hand
+    their children to the parent; levels are recomputed from the new nesting,
+    and single-child frames are collapsed again."""
+    while True:
+        by_id = {s.id: s for s in segments}
+        fold = next(
+            (
+                f for f in segments
+                if f.synthetic and f.parent_id in by_id and by_id[f.parent_id].synthetic
+                and teller(f) is not None and teller(f) == teller(by_id[f.parent_id])
+            ),
+            None,
+        )
+        if fold is None:
+            break
+        segments = [
+            s.model_copy(update={"parent_id": fold.parent_id}) if s.parent_id == fold.id else s
+            for s in segments
+            if s.id != fold.id
+        ]
+    return _collapse_single_child_frames(_frame_levels(segments))
+
+
+def _frame_levels(segments: list[S]) -> list[S]:
+    """A frame's level is its depth among frames (1, 2, capped); segments
+    directly inside a frame take the frame's level."""
+    by_id = {s.id: s for s in segments}
+    level: dict[str, int] = {}
+
+    def frame_level(frame: Segment) -> int:
+        if frame.id not in level:
+            parent = by_id.get(frame.parent_id) if frame.parent_id else None
+            above = frame_level(parent) if parent is not None and parent.synthetic else 0
+            level[frame.id] = min(above + 1, MAX_FRAME_LEVEL)
+        return level[frame.id]
+
+    out = []
+    for s in segments:
+        parent = by_id.get(s.parent_id) if s.parent_id else None
+        if s.synthetic:
+            s = s.model_copy(update={"narrative_level": frame_level(s)})
+        elif parent is not None and parent.synthetic:
+            s = s.model_copy(update={"narrative_level": frame_level(parent)})
+        out.append(s)
+    return out
+
+
+def _collapse_single_child_frames(segments: list[S]) -> list[S]:
     """Drop synthetic frames with exactly one direct child (a segment or a
     sub-frame); the child takes the frame's place. Remaining frames are
     renumbered f01, f02, ... in reading order."""

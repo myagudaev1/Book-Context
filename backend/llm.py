@@ -6,12 +6,15 @@ Each provider call is logged to logs/calls.jsonl with metadata only: no
 prompts, no replies, no book text, no keys.
 """
 
+import contextvars
 import json
 import os
 import re
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal, TypeVar
+from typing import Any, Iterator, Literal, TypeVar
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
@@ -23,6 +26,30 @@ MAX_ERROR_CHARS = 2000
 
 Role = Literal["cheap", "strong"]
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class Usage:
+    """Token and cost totals of every provider call made inside `track_usage`."""
+
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    calls: int = 0
+
+
+_usage: contextvars.ContextVar[Usage | None] = contextvars.ContextVar("llm_usage", default=None)
+
+
+@contextmanager
+def track_usage() -> Iterator[Usage]:
+    """Collect usage of all calls in this context, including asyncio tasks it starts."""
+    usage = Usage()
+    token = _usage.set(usage)
+    try:
+        yield usage
+    finally:
+        _usage.reset(token)
 
 
 class LLMError(Exception):
@@ -96,6 +123,12 @@ async def _complete(
         cost = float(litellm.completion_cost(completion_response=response))
     except Exception:
         cost = None  # model missing from LiteLLM's price map
+    tracker = _usage.get()
+    if tracker is not None:
+        tracker.calls += 1
+        tracker.tokens_in += getattr(usage, "prompt_tokens", 0) or 0
+        tracker.tokens_out += getattr(usage, "completion_tokens", 0) or 0
+        tracker.cost_usd += cost or 0.0
     _log(
         stage,
         role,

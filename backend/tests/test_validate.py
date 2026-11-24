@@ -1,11 +1,15 @@
 """Code checks of section 3.6: IDs, nesting, overlaps, quotes, chunk joining,
 the small-sibling merge safety net, and narrative frame building."""
 
+import pytest
+
+from backend.pipeline import chunk as chunk_module
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.sentences import number_sentences
 from backend.pipeline.validate import (
     Index,
     build_frames,
+    fold_frames,
     merge_small_siblings,
     mostly_match,
     validate_and_join,
@@ -24,7 +28,23 @@ from backend.schemas import (
 BOOK = number_sentences(
     [Section(title="Chapter 1", paragraphs=[f"Sentence number {n} of the story." for n in range(1, 13)])]
 )
-CHUNK = make_chunks(BOOK, chunk_tokens=100_000)[0]  # everything in one chunk
+
+CHUNK_LIMIT = 40  # small enough that the short test books split into several chunks
+
+
+def fake_count_tokens(text: str) -> int:
+    """Deterministic stand-in for tiktoken: one token per word, at least one.
+    Keeps chunk boundaries identical on machines without the vocabulary file."""
+    return max(1, len(text.split()))
+
+
+@pytest.fixture(autouse=True)
+def offline_tokens(monkeypatch):
+    monkeypatch.setattr(chunk_module, "count_tokens", fake_count_tokens)
+
+
+def whole_book_chunk():
+    return make_chunks(BOOK, chunk_tokens=100_000)[0]  # everything in one chunk
 
 
 def seg(local_id: str, start: int, end: int, **kwargs) -> ExtractedSegment:
@@ -46,7 +66,7 @@ def seg(local_id: str, start: int, end: int, **kwargs) -> ExtractedSegment:
 
 
 def validate(*segments: ExtractedSegment):
-    return validate_chunk(Index(BOOK), CHUNK, ChunkExtraction(segments=list(segments)))
+    return validate_chunk(Index(BOOK), whole_book_chunk(), ChunkExtraction(segments=list(segments)))
 
 
 def on_scene(*names: str) -> list[SegmentCharacter]:
@@ -72,7 +92,7 @@ def test_segment_spilling_out_of_the_chunk_is_clamped():
     book = number_sentences(
         [Section(title=None, paragraphs=[f"Word {n}." for n in range(1, 13)])], chapters=False
     )
-    chunks = make_chunks(book, chunk_tokens=120)
+    chunks = make_chunks(book, chunk_tokens=CHUNK_LIMIT)
     assert len(chunks) > 1
     second = chunks[1]
     extraction = ChunkExtraction(segments=[seg("a", 1, 12)])  # covers the whole book
@@ -147,7 +167,7 @@ def make_two_chunk_book(paragraphs: int = 12):
         [Section(title=None, paragraphs=[f"Word {n}." for n in range(1, paragraphs + 1)])],
         chapters=False,
     )
-    chunks = make_chunks(book, chunk_tokens=120)
+    chunks = make_chunks(book, chunk_tokens=CHUNK_LIMIT)
     assert len(chunks) >= 2
     return book, chunks
 
@@ -412,3 +432,83 @@ def test_failed_chunk_blocks_the_join_and_is_reported():
     assert result.failed_chunks == [chunks[1].id]
     tops = [s for s in result.segments if s.parent_id is None]
     assert len(tops) == 2  # not joined across the gap
+
+
+# ---------- folding frames by merged character (Phase 3 fix) ----------
+
+
+def creature_book():
+    """Walton > Victor's tale > the creature's tale, but the creature is
+    labelled "the dæmon" in one chunk and "Creature" in the next: name
+    clustering nests a second frame inside the first."""
+    kept, _ = validate(
+        seg("w", 1, 2, narrator="Walton", characters=on_scene("Walton")),
+        seg("v1", 3, 3, narrator="Victor", narrative_level=1, characters=on_scene("A")),
+        seg("d1", 4, 5, narrator="the dæmon", narrative_level=2, characters=on_scene("B")),
+        seg("d2", 6, 6, narrator="the dæmon", narrative_level=2, characters=on_scene("C")),
+        seg("c1", 7, 8, narrator="Creature", narrative_level=2, characters=on_scene("D")),
+        seg("c2", 9, 10, narrator="Creature", narrative_level=2, characters=on_scene("E")),
+        seg("v2", 11, 12, narrator="Victor", narrative_level=1, characters=on_scene("F")),
+    )
+    return build_frames(kept)
+
+
+TELLERS = {"victor": "ch001", "the dæmon": "ch002", "creature": "ch002"}
+
+
+def teller(frame):
+    return TELLERS.get(frame.narrator.lower())
+
+
+def test_name_clustering_alone_nests_one_teller_twice():
+    frames = [s for s in creature_book() if s.synthetic]
+    assert [f.narrator for f in frames] == ["Victor", "the dæmon", "Creature"]
+    assert frames[2].parent_id == frames[1].id  # the same teller nested in itself
+
+
+def test_fold_frames_merges_a_frame_into_its_same_teller_parent():
+    folded = fold_frames(creature_book(), teller)
+    frames = [s for s in folded if s.synthetic]
+    assert [(f.id, f.narrator, f.narrative_level) for f in frames] == [
+        ("f01", "Victor", 1),
+        ("f02", "the dæmon", 2),
+    ]
+    by_title = {s.title: s for s in folded}
+    for name in ("d1", "d2", "c1", "c2"):
+        assert by_title[f"Segment {name}"].parent_id == "f02"
+        assert by_title[f"Segment {name}"].narrative_level == 2
+    assert by_title["Segment v2"].parent_id == "f01"
+    assert by_title["Segment w"].parent_id is None
+
+
+def test_fold_frames_keeps_different_tellers_apart():
+    before = creature_book()
+    folded = fold_frames(before, lambda frame: frame.narrator)  # every name a different person
+    assert [s.id for s in folded if s.synthetic] == [s.id for s in before if s.synthetic]
+
+
+def test_fold_frames_recomputes_levels_when_a_middle_frame_goes():
+    """Victor (1) > dæmon (2) > Creature (2): if Victor and the dæmon were one
+    teller, the creature frame moves up to level 2 under the merged frame and
+    the folded frame's own segments become level 1."""
+    folded = fold_frames(creature_book(), lambda f: "ch001" if f.narrator in ("Victor", "the dæmon") else "ch002")
+    frames = {s.narrator: s for s in folded if s.synthetic}
+    assert set(frames) == {"Victor", "Creature"}
+    assert frames["Creature"].parent_id == frames["Victor"].id
+    assert frames["Creature"].narrative_level == 2
+    by_title = {s.title: s for s in folded}
+    assert by_title["Segment d1"].narrative_level == 1
+
+
+def test_expository_books_get_no_frames():
+    book, chunks = make_two_chunk_book()
+    _, extractions = two_chunk_extractions(book, chunks[:2], continues=False)
+    for n, extraction in enumerate(extractions.values()):
+        for raw in extraction.segments:
+            raw.narrator, raw.narrative_level, raw.location = "Robert", 1, f"place {n}"
+    extractions.update({c.id: ChunkExtraction(segments=[]) for c in chunks[2:]})
+    with_frames = validate_and_join(book, chunks, extractions)
+    without = validate_and_join(book, chunks, extractions, frames=False)
+    assert any(s.synthetic for s in with_frames.segments)
+    assert not any(s.synthetic for s in without.segments)
+    assert all(s.parent_id is None and s.narrative_level == 1 for s in without.segments)
