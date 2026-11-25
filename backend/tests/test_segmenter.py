@@ -192,23 +192,137 @@ def test_passage_end_question_offers_the_next_contexts_and_later(monkeypatch):
     assert "P0011.S1" in ends[0].options["C5"] and ends[0].catch_all == "later"
 
 
-def test_blocked_window_is_recorded_and_the_rest_continues(monkeypatch):
-    real = fakes.install(monkeypatch, answer)
+BLOCKED = "Line 3 3 of the tale"  # any Decision call that shows this sentence is refused
+
+
+def refuse_blocked_text(monkeypatch, answerer=None):
+    """Fake Decisions API that refuses every call showing BLOCKED. Returns the calls answered."""
+    calls = fakes.install(monkeypatch, answerer or answer)
     fake_decide = llm.decide
 
     async def sometimes_blocked(stage, shared, questions):
-        if stage == "seg_pass1" and "P0001.S2" in shared and "=== Text to judge ===\n<<CHAPTER 1" in shared:
+        if BLOCKED in shared:
             raise llm.DecisionBlocked("blocked")
         return await fake_decide(stage, shared, questions)
 
     monkeypatch.setattr(llm, "decide", sometimes_blocked)
+    return calls
+
+
+def small_windows(monkeypatch, **settings):
+    """Windows of two paragraphs (window 2 = P0003.S1 to P0004.S5), one sentence of context."""
     cfg = config.load_config().model_copy(deep=True)
     cfg.segmenter_settings.window_tokens = 200
+    cfg.segmenter_settings.context_tokens = 20
+    cfg.segmenter_settings.min_context_words = 10
+    for key, value in settings.items():
+        setattr(cfg.segmenter_settings, key, value)
     monkeypatch.setattr(seg, "load_config", lambda: cfg)
+
+
+def haiku_reply(segments):
+    async def fake_call(stage, role, messages, schema):
+        fake_call.seen.append((stage, messages[-1]["content"]))
+        return schema.model_validate({"segments": [{"title": "t", "summary": "s", **x} for x in segments]})
+
+    fake_call.seen = []
+    return fake_call
+
+
+def test_blocked_window_is_split_by_haiku_and_its_cuts_are_protected(monkeypatch):
+    refuse_blocked_text(monkeypatch)
+    small_windows(monkeypatch)
+    # Haiku: one scene over the window with a letter (P0003.S3 to P0003.S4) inside it.
+    fake_call = haiku_reply([
+        {"local_id": "b02-01", "start": "P0003.S1", "end": "P0004.S5"},
+        {"local_id": "b02-02", "start": "P0003.S3", "end": "P0003.S4", "parent_local_id": "b02-01"},
+    ])
+    monkeypatch.setattr(llm, "call", fake_call)
+    numbered = book(12, 5)
     with llm.track_usage() as usage:
-        run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
-    assert run.blocked_windows == [1] and usage.fallbacks == {"seg_pass1": 1}
-    assert run.tree is not None
+        run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
+    assert run.blocked_windows == [2] and usage.fallbacks["seg_pass1"] == 1
+    # One extract_v4 call for exactly that window, with the sentence before it as read-only context.
+    assert [stage for stage, _ in fake_call.seen] == ["extract"]
+    user = fake_call.seen[0][1]
+    assert "[P0003.S1]" in user and "[P0004.S5]" in user and "[P0005.S1]" not in user and "[P0002.S5]" in user
+    assert run.haiku_windows == [{"window": 2, "owned": [10, 19], "segments": 2, "cuts": [10, 12, 14]}]
+    assert {10, 12, 14} <= set(run.cuts) and {10, 12, 14} <= set(run.protected)
+    assert run.change[12] == {"embed_start": 1.0} and run.change[14] == {"embed_end": 1.0}
+    assert run.change[11] == {"same": 1.0}
+    # Later calls that still show the refused text are skipped and counted, not fatal.
+    assert run.blocked_calls and all(usage.fallbacks[k] == v for k, v in run.blocked_calls.items())
+    # The letter stays nested in its scene, which resumes after it.
+    rows = seg.segment_rows(run, seg.Sentences.of(numbered))
+    letter = next(r for r in rows if r["start"] == "P0003.S3")
+    assert letter["end"] == "P0003.S4" and letter["parent_id"] is not None
+    parent = next(r for r in rows if r["id"] == letter["parent_id"])
+    assert parent["start"] == "P0003.S1"
+    notes = seg.fallback_warnings(run, seg.Sentences.of(numbered))
+    assert notes[0] == "window 2 (P0003.S1 to P0004.S5) was refused by the Decisions API: split by Haiku extract_v4 (2 segments)"
+    data = seg.run_json(run, seg.Sentences.of(numbered))
+    assert data["haiku_windows"] == run.haiku_windows and data["blocked_calls"] == run.blocked_calls
+
+
+def test_blocked_window_stays_one_context_when_haiku_fails_too(monkeypatch):
+    refuse_blocked_text(monkeypatch)
+    small_windows(monkeypatch)
+
+    async def failing(stage, role, messages, schema):
+        raise llm.LLMValidationError("extract: reply failed validation twice")
+
+    monkeypatch.setattr(llm, "call", failing)
+    numbered = book(12, 5)
+    run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
+    assert run.haiku_windows == [{"window": 2, "owned": [10, 19], "error": "LLMValidationError", "segments": 0, "cuts": [10]}]
+    assert not any(10 < c <= 19 for c in run.cuts) and 10 in run.protected
+    assert "Haiku failed too (LLMValidationError): kept as one context" in seg.fallback_warnings(run, seg.Sentences.of(numbered))[0]
+
+
+def test_first_window_blocked_needs_no_cut_at_the_book_start(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    fake_decide = llm.decide
+
+    async def first_window_blocked(stage, shared, questions):
+        if stage == "seg_pass1" and "=== Text to judge ===\n<<CHAPTER 1" in shared:
+            raise llm.DecisionBlocked("blocked")
+        return await fake_decide(stage, shared, questions)
+
+    monkeypatch.setattr(llm, "decide", first_window_blocked)
+    small_windows(monkeypatch)
+    monkeypatch.setattr(llm, "call", haiku_reply([{"local_id": "b01-01", "start": "P0001.S1", "end": "P0002.S5"}]))
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    assert run.blocked_windows == [1] and run.haiku_windows[0]["cuts"] == []
+    assert run.tree is not None and run.contexts[0][0] == 0
+
+
+def test_a_refused_pass3_call_keeps_the_nesting_pass1_suggested(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    fake_decide = llm.decide
+
+    async def pass3_blocked(stage, shared, questions):
+        if stage == "seg_pass3":
+            raise llm.DecisionBlocked("blocked")
+        return await fake_decide(stage, shared, questions)
+
+    monkeypatch.setattr(llm, "decide", pass3_blocked)
+    numbered = book(12, 5)
+    with llm.track_usage() as usage:
+        run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
+    assert run.blocked_calls["seg_pass3"] >= 1 and usage.fallbacks["seg_pass3"] == run.blocked_calls["seg_pass3"]
+    # P0010.S1 was an embedded start in pass 1, so the flashback is still nested.
+    rows = seg.segment_rows(run, seg.Sentences.of(numbered))
+    flashback = next(r for r in rows if r["start"] == "P0010.S1")
+    assert flashback["parent_id"] is not None
+    assert seg.nest_from_pass1({"same": 0.1, "embed_end": 0.8}) == {"continues": 0.0, "inside": 0.0, "returns": 1.0}
+    assert seg.nest_from_pass1({}) == {"continues": 1.0, "inside": 0.0, "returns": 0.0}
+
+
+def test_unusable_results_and_their_reasons():
+    rows = [{}] * 3
+    assert seg.unusable(rows[:2], 10_000) == "only 2 context(s), at least 3 expected"
+    assert seg.unusable(rows, 240) is None  # exactly one context per 80 words is fine
+    assert seg.unusable(rows, 239) == "3 contexts for 239 words, more than one per 80 words on average"
 
 
 def test_sentence_end_question_offers_the_next_sentences_and_later(monkeypatch):

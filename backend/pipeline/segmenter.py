@@ -27,6 +27,13 @@ question cannot see the others. All windows and groups of one pass run in
 parallel. Every probability is kept in a `ContextRun` so thresholds can be
 tuned offline without new calls. No book text is logged; the text goes only
 into the Decision calls.
+
+Safety blocks (`DecisionBlocked`): a refused pass-1 window is split by Haiku
+with the `extract_v4` path instead (`split_blocked_windows`); its segment
+starts become protected cuts. A refused call of a later pass is skipped and
+its defaults are used (no join, no split, no passage end, the nesting pass 1
+suggested). Both are counted in `stats.fallbacks`. When the whole result is
+unusable (`unusable`), run.py replaces it with the Haiku segmenter.
 """
 
 import asyncio
@@ -34,18 +41,22 @@ import time
 from dataclasses import dataclass, field
 
 from backend import llm
-from backend.config import decision_templates, load_config
+from backend.config import claude_concurrency, decision_templates, load_config
 from backend.pipeline import context_builder as cb
 from backend.pipeline.decisions import build_question
+from backend.pipeline.extract import extract_chunk
 from backend.pipeline.sentences import render_range
 from backend.pipeline.tokens import count_tokens
-from backend.schemas import DecisionQuestion, NumberedBook, ProfileName
+from backend.pipeline.validate import Index, validate_chunk
+from backend.schemas import CarryOver, Chunk, DecisionQuestion, DecisionResult, NumberedBook, ProfileName, Segment
 
 PROMPT = "decision_contexts"
 BACK_EXCERPT_SENTENCES = 2  # first and last sentences shown for each context a passage may return to
 END_LISTED = 5  # the passage-end question offers the starts of this many following contexts
 END_EXCERPT = (3, 2)  # first and last sentences shown for each context in the passage-end call
 SPLIT_ROUNDS = 2  # split checks of oversized drafts after the join rounds
+MIN_CONTEXTS = 3  # fewer contexts than this: the result is unusable (Haiku segmenter instead)
+MIN_WORDS_PER_CONTEXT = 80  # more than one context per this many words on average: unusable too
 
 
 @dataclass
@@ -192,6 +203,8 @@ class ContextRun:
     tree: cb.Tree | None = None
     stats: dict[str, PassStats] = field(default_factory=dict)
     blocked_windows: list[int] = field(default_factory=list)
+    haiku_windows: list[dict] = field(default_factory=list)  # blocked windows split by Haiku instead
+    blocked_calls: dict[str, int] = field(default_factory=dict)  # later passes: refused calls, by stage
 
     def p_change(self) -> list[float]:
         return [cb.change_probability(p) if i else 1.0 for i, p in enumerate(self.change)]
@@ -220,6 +233,17 @@ INPUT_NOTE = (
     "Each sentence is prefixed with its ID in brackets. Lines such as <<CHAPTER ...>> "
     "and <<BREAK>> are markers, not sentences; paragraphs and chapters are only hints."
 )
+
+
+async def decide_or_skip(stage: str, shared: str, questions: list[DecisionQuestion], run: ContextRun) -> DecisionResult | None:
+    """A Decision call of passes 2 and 3 (and the sentence-level ends). A
+    safety block returns None and is counted; the caller uses its defaults."""
+    try:
+        return await llm.decide(stage, shared, questions)
+    except llm.DecisionBlocked:
+        run.blocked_calls[stage] = run.blocked_calls.get(stage, 0) + 1
+        llm.note_fallback(stage)
+        return None
 
 
 # ---------- pass 1 ----------
@@ -287,7 +311,9 @@ async def ask_sentence_ends(
             options={str(k + 1): f"sentence {sents.ids[i]}" for k, i in enumerate(listed[s])},
             start=sents.ids[s],
         )
-        result = await llm.decide("seg_ends", shared, [question])
+        result = await decide_or_skip("seg_ends", shared, [question], run)
+        if result is None:
+            return  # no answer: the passage end stays open (as `later`)
         stats.add(result, 1)
         run.sentence_end[s] = {o: round(p, 4) for o, p in result.answers[question.key].probabilities.items()}
 
@@ -385,7 +411,9 @@ async def ask_joins(
             build_question(PROMPT, "same", f"j{k}", a=f"D{k + 1}", b=f"D{k + 2}", anchor=words.anchor) for k in mine
         ]
         shared = "\n\n".join([f"Book title: {title}", words.rules, INPUT_NOTE] + [blocks[k][0] for k in shown])
-        result = await llm.decide("seg_pass2", shared, questions)
+        result = await decide_or_skip("seg_pass2", shared, questions, run)
+        if result is None:
+            return  # no answer: these pairs are not joined
         stats.add(result, len(questions))
         for k in mine:
             same[k] = round(result.answers[f"j{k}"].p_yes, 4)
@@ -411,7 +439,9 @@ async def ask_splits(
             for k in ks
         ]
         shared = "\n\n".join([f"Book title: {title}", words.rules, INPUT_NOTE] + [blocks[k][0] for k in ks])
-        result = await llm.decide("seg_pass2", shared, questions)
+        result = await decide_or_skip("seg_pass2", shared, questions, run)
+        if result is None:
+            return  # no answer: these drafts are not split
         stats.add(result, len(questions))
         for k in ks:
             split[k] = round(result.answers[f"s{k}"].p_yes, 4)
@@ -479,6 +509,18 @@ async def pass2(
 # ---------- pass 3 ----------
 
 
+def nest_from_pass1(change: dict[str, float]) -> dict[str, float]:
+    """The nesting pass 1 suggests for a context start, used when the pass-3
+    call was refused: the start of an embedded passage is inside, its end
+    returns, anything else continues."""
+    kind = cb.change_type(change) if change else cb.SAME
+    if kind == cb.EMBED_START:
+        return dict(cb.INSIDE)
+    if kind == cb.EMBED_END:
+        return {"continues": 0.0, "inside": 0.0, "returns": 1.0}
+    return dict(cb.CONTINUES)
+
+
 async def pass3(
     book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, contexts: list[cb.Range], run: ContextRun
 ) -> None:
@@ -506,7 +548,11 @@ async def pass3(
                 )
         shown = ([owned[0] - 1] if owned[0] > 0 else []) + owned  # the context before, for `nest` and `voice`
         shared = "\n\n".join([f"Book title: {title}", INPUT_NOTE] + [block(k) for k in shown])
-        result = await llm.decide("seg_pass3", shared, questions)
+        result = await decide_or_skip("seg_pass3", shared, questions, run)
+        if result is None:
+            for k in owned:  # no answer: the nesting pass 1 suggested, kind unknown
+                run.nest[k] = nest_from_pass1(run.change[contexts[k][0]]) if k > 0 else {}
+            return
         stats.add(result, len(questions))
         for k in owned:
             run.kind[k] = {o: round(p, 4) for o, p in result.answers[f"k{k}"].probabilities.items()}
@@ -562,7 +608,9 @@ async def ask_ends(
         )
         for i in asked
     ]
-    result = await llm.decide("seg_pass3", shared, questions)
+    result = await decide_or_skip("seg_pass3", shared, questions, run)
+    if result is None:
+        return  # no answers: each passage ends at the first context that is not a passage
     stats.add(result, len(questions))
     for i in asked:
         run.end[i] = {o: round(p, 4) for o, p in result.answers[f"e{i}"].probabilities.items()}
@@ -593,7 +641,9 @@ async def ask_back(
     ]
     if not questions:
         return
-    result = await llm.decide("seg_pass3", shared, questions)
+    result = await decide_or_skip("seg_pass3", shared, questions, run)
+    if result is None:
+        return  # no answers: the first tree stands
     stats.add(result, len(questions))
     for q in questions:
         run.back[int(q.key[1:])] = {o: round(p, 4) for o, p in result.answers[q.key].probabilities.items()}
@@ -607,6 +657,113 @@ def back_targets(run: ContextRun) -> dict[int, int | None]:
     return out
 
 
+# ---------- refused pass-1 windows: Haiku splits them ----------
+
+
+def cuts_from_segments(segments: list[Segment], position: dict[str, int], a: int, b: int) -> dict[int, str]:
+    """Cuts (sentence index -> pass-1 change type) from Haiku's segments of the
+    range a..b: the start of every segment (an embedded start if it is
+    nested), and the sentence after a nested segment whose parent goes on (the
+    text returns there). The range start is a cut unless the first segment
+    continues the text before it."""
+    out: dict[int, str] = {}
+    by_id = {s.id: s for s in segments}
+    for s in sorted(segments, key=lambda s: (position[s.start], -position[s.end])):
+        start, end = position[s.start], position[s.end]
+        nested = s.parent_id is not None
+        if start > 0 and not (start == a and s.continues_previous):
+            out.setdefault(start, cb.EMBED_START if nested else "action")
+        parent = by_id.get(s.parent_id) if nested else None
+        if parent is not None and end + 1 <= min(b, position[parent.end]):
+            out.setdefault(end + 1, cb.EMBED_END)
+    return out
+
+
+def window_chunk(book: NumberedBook, sents: Sentences, window: Window) -> Chunk:
+    """A pass-1 window as an extraction chunk, with the text before it as read-only context."""
+    paragraph_of = [k for k, p in enumerate(book.paragraphs) for _ in p.sentences]
+    a, b = window.owned
+    before = window.before
+    return Chunk(
+        index=window.index,
+        id=f"b{window.index:02d}",
+        start=sents.ids[a],
+        end=sents.ids[b],
+        first_paragraph=paragraph_of[a],
+        last_paragraph=paragraph_of[b],
+        tokens=sum(sents.tokens[a : b + 1]),
+        carry_over=CarryOver(start=sents.ids[before[0]], end=sents.ids[before[1]]) if before else CarryOver(),
+    )
+
+
+async def split_blocked_windows(
+    book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, run: ContextRun
+) -> set[int]:
+    """Each pass-1 window the Decisions API refused is split by Haiku with the
+    `extract_v4` path. Its sentences get pass-1 answers made from Haiku's
+    segments (a cut is certain, every other sentence is `same`), so the later
+    passes read the range like any other window. Returns the cuts, which
+    stay protected. If Haiku fails too, the window is one context."""
+    if not run.blocked_windows:
+        return set()
+    cfg = load_config().segmenter_settings
+    windows = {w.index: w for w in make_windows(sents, cfg.window_tokens, cfg.context_tokens)}
+    index = Index(book)
+    semaphore = asyncio.Semaphore(claude_concurrency())
+    cuts: set[int] = set()
+
+    async def one(window: Window) -> None:
+        a, b = window.owned
+        chunk = window_chunk(book, sents, window)
+        record: dict = {"window": window.index, "owned": [a, b]}
+        try:
+            async with semaphore:
+                extraction = await extract_chunk(book, chunk, profile, title)
+            segments, _ = validate_chunk(index, chunk, extraction)
+        except llm.LLMError as err:
+            segments, record["error"] = [], type(err).__name__
+        found = cuts_from_segments(segments, index.position, a, b) if segments else ({a: "action"} if a > 0 else {})
+        for i in range(max(a, 1), b + 1):
+            run.change[i] = {found[i]: 1.0} if i in found else {cb.SAME: 1.0}
+        record.update(segments=len(segments), cuts=sorted(found))
+        run.haiku_windows.append(record)
+        cuts.update(found)
+
+    await asyncio.gather(*(one(windows[k]) for k in sorted(run.blocked_windows)))
+    run.haiku_windows.sort(key=lambda r: r["window"])
+    return cuts
+
+
+def unusable(rows: list[dict], total_words: int) -> str | None:
+    """Why the segmenter's contexts cannot be used for this book, or None:
+    fewer than MIN_CONTEXTS contexts, or more than one context per
+    MIN_WORDS_PER_CONTEXT words on average. run.py then splits the whole book
+    with the Haiku segmenter instead."""
+    if len(rows) < MIN_CONTEXTS:
+        return f"only {len(rows)} context(s), at least {MIN_CONTEXTS} expected"
+    if len(rows) * MIN_WORDS_PER_CONTEXT > total_words:
+        return (
+            f"{len(rows)} contexts for {total_words} words, more than one per "
+            f"{MIN_WORDS_PER_CONTEXT} words on average"
+        )
+    return None
+
+
+def fallback_warnings(run: ContextRun, sents: Sentences) -> list[str]:
+    """Plain-language notes on every refused call, for book.warnings."""
+    out = []
+    for r in run.haiku_windows:
+        a, b = r["owned"]
+        where = f"window {r['window']} ({sents.ids[a]} to {sents.ids[b]})"
+        if "error" in r:
+            out.append(f"{where} was refused by the Decisions API and Haiku failed too ({r['error']}): kept as one context")
+        else:
+            out.append(f"{where} was refused by the Decisions API: split by Haiku extract_v4 ({r['segments']} segments)")
+    for stage, count in sorted(run.blocked_calls.items()):
+        out.append(f"{count} {stage} call(s) refused by the Decisions API: defaults used")
+    return out
+
+
 # ---------- the whole segmenter ----------
 
 
@@ -616,14 +773,17 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
     sents = Sentences.of(book)
     run = ContextRun(n=len(sents.ids))
     await pass1(book, sents, title, profile, run)
+    haiku = await split_blocked_windows(book, sents, title, profile, run)
     p_change = run.p_change()
     types = run.change_types()
     run.candidates = len(cb.cuts_from_pass1(p_change, th["candidate"]))
-    run.cuts = cb.peak_cuts(p_change, types, th["candidate"], cfg.peak_radius, cfg.min_cut_gap)
+    # Haiku's cuts in refused windows are kept as they are (no peak picking).
+    run.cuts = sorted(set(cb.peak_cuts(p_change, types, th["candidate"], cfg.peak_radius, cfg.min_cut_gap)) | haiku)
 
     # Strong starts of a letter, flashback, dream or told story: where does each end?
+    # (Haiku already gave the ends of the passages in refused windows.)
     strength = list(p_change)  # how sure each cut is: pass 1, or the sentence-level end answer
-    starts = cb.strong_starts(run.cuts, p_change, types, th["passage_start"])
+    starts = [c for c in cb.strong_starts(run.cuts, p_change, types, th["passage_start"]) if c not in haiku]
     ends = await ask_sentence_ends(book, sents, title, starts, run) if starts else {}
     for start, end in ends.items():
         if end is not None:
@@ -631,7 +791,7 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
             option = str(run.sentence_listed[start].index(end) + 1)
             strength[end] = max(strength[end], run.sentence_end[start][option])
     cuts = cb.add_end_cuts(run.cuts, ends)
-    run.protected = [c for c in cuts if strength[c] >= th["protect"]]
+    run.protected = [c for c in cuts if strength[c] >= th["protect"] or c in haiku]
     drafts = await pass2(book, sents, title, profile, cb.drafts_from_cuts(run.n, cuts), set(run.protected), run)
 
     embedded = {
@@ -753,4 +913,6 @@ def run_json(run: ContextRun, sents: Sentences) -> dict:
         "segments": segment_rows(run, sents) if tree else [],
         "stats": {name: vars(s) for name, s in run.stats.items()},
         "blocked_windows": run.blocked_windows,
+        "haiku_windows": run.haiku_windows,
+        "blocked_calls": run.blocked_calls,
     }

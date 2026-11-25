@@ -121,6 +121,22 @@ def test_each_batch_is_labelled_as_soon_as_its_words_arrive(monkeypatch):
     assert sorted(progress) == [(2, 4), (4, 4)]
 
 
+def test_a_parent_context_is_labelled_without_its_nested_child(monkeypatch):
+    numbered = small_book()
+
+    async def fake_call(stage, role, messages, schema):
+        return schema.model_validate(words_for(listed_ids(messages[-1]["content"])).model_dump())
+
+    monkeypatch.setattr(llm, "call", fake_call)
+    calls = fakes.install(monkeypatch, hybrid.decision_answer)
+    asyncio.run(ds.describe_and_label(numbered, Index(numbered), ROWS, "Test", "narrative_fiction"))
+    parent = next(c["input"] for c in calls if "Passage: segment w01-01 " in c["input"])
+    child = next(c["input"] for c in calls if "Passage: segment w01-02 " in c["input"])
+    assert "Line 4 1 of the tale" not in parent and "Line 3 5 of the tale" in parent and "Line 5 1 of the tale" in parent
+    assert "[a nested passage, see its own context]" in parent
+    assert "Line 4 1 of the tale" in child and "nested" not in child
+
+
 def test_frames_come_from_the_segmenter_tree():
     numbered = small_book()
     index = Index(numbered)
@@ -193,6 +209,7 @@ async def pipeline_call(stage, role, messages, schema):
 
 
 def test_full_pipeline_with_the_decision_segmenter(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_module.segmenter, "MIN_WORDS_PER_CONTEXT", 50)  # the toy story has 72 words per context
     monkeypatch.setattr(run_module, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(llm, "call", pipeline_call)
     decisions = fakes.install(monkeypatch, pipeline_answer)
@@ -220,3 +237,66 @@ def test_full_pipeline_with_the_decision_segmenter(tmp_path, monkeypatch):
     assert (run_module.CACHE_DIR / f"{sha}_{prompts_hash()}.json").exists()
     assert run_module.contexts_path(sha).exists()
     assert book.warnings == []
+
+
+# ---------- whole-book fallback to the Haiku segmenter ----------
+
+
+def no_cut_answer(q, shared):
+    if "does a new context start" in q.text:
+        return fakes.choice(q, "same", 0.95)  # one context for the whole book: unusable
+    return pipeline_answer(q, shared)
+
+
+def run_with_fallback(tmp_path, monkeypatch, answer):
+    monkeypatch.setattr(run_module, "CACHE_DIR", tmp_path / "cache")
+    claude_stages = []
+
+    async def tracking_call(stage, role, messages, schema):
+        claude_stages.append(stage)
+        return await pipeline_call(stage, role, messages, schema)
+
+    monkeypatch.setattr(llm, "call", tracking_call)
+    fakes.install(monkeypatch, answer)
+    path = tmp_path / "story.txt"
+    path.write_text(hybrid.STORY, encoding="utf-8")
+    return path, asyncio.run(run_module.run_book(path)), claude_stages
+
+
+def test_unusable_segmenter_result_falls_back_to_the_haiku_segmenter(tmp_path, monkeypatch):
+    path, book, claude_stages = run_with_fallback(tmp_path, monkeypatch, no_cut_answer)
+    reason = "only 1 context(s), at least 3 expected"
+    assert book.stats.segmenter_fallback == reason and book.stats.fallbacks["segmenter"] == 1
+    assert f"segmenter: the Haiku segmenter split the whole book instead ({reason})" in book.warnings
+    assert "extract" in claude_stages and "describe_segments" not in claude_stages
+    real = [s for s in book.segments if not s.synthetic]
+    assert len(real) > 1 and all(s.id.startswith("c") for s in real)  # Haiku chunk ids
+    assert all(s.decision is not None and s.decision.source == "decision" for s in real)  # still labelled by Decision
+    assert {"segmenting", "fallback_extracting", "labelling"} <= set(book.stats.seconds_by_stage)
+    sha = run_module.file_sha256(path)
+    assert run_module.contexts_path(sha).exists()  # the unusable run is kept for inspection
+    assert (run_module.CACHE_DIR / f"{sha}_{prompts_hash()}.json").exists()
+
+
+def test_failed_segmenter_falls_back_to_the_haiku_segmenter(tmp_path, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise llm.LLMError("Decisions API unavailable")
+
+    monkeypatch.setattr(run_module.segmenter, "segment", broken)
+    _, book, claude_stages = run_with_fallback(tmp_path, monkeypatch, pipeline_answer)
+    assert book.stats.segmenter_fallback == "the decision segmenter failed: LLMError: Decisions API unavailable"
+    assert book.stats.fallbacks["segmenter"] == 1 and "extract" in claude_stages
+    assert any(w.startswith("segmenter: the Haiku segmenter split the whole book instead") for w in book.warnings)
+
+
+def test_too_many_contexts_for_the_words_falls_back_to_the_haiku_segmenter(tmp_path, monkeypatch):
+    _, book, claude_stages = run_with_fallback(tmp_path, monkeypatch, pipeline_answer)
+    reason = "4 contexts for 288 words, more than one per 80 words on average"
+    assert book.stats.segmenter_fallback == reason and "extract" in claude_stages
+
+
+def test_a_usable_segmenter_result_records_no_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_module.segmenter, "MIN_WORDS_PER_CONTEXT", 50)
+    _, book, claude_stages = run_with_fallback(tmp_path, monkeypatch, pipeline_answer)
+    assert book.stats.segmenter_fallback is None and "segmenter" not in book.stats.fallbacks
+    assert "extract" not in claude_stages

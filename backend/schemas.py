@@ -493,6 +493,8 @@ class BookStats(BaseModel):
     fallbacks: dict[str, int] = {}  # stage -> Decision steps replaced by the Claude path
     unlabelled_segments: int = 0  # Decision and Haiku labelling both failed
     storyline_stretches: dict[str, int] = {}  # storyline id -> separate stretches in reading order
+    # segmenter decision only: why the whole book went to the Haiku segmenter instead (None: it did not)
+    segmenter_fallback: str | None = None
 
 
 class BookVersions(BaseModel):

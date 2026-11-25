@@ -177,6 +177,7 @@ async def _run_stages(
     hybrid = active_engine() == "gemini_hybrid"
     decision = hybrid and active_segmenter() == "decision"  # Phase B: Gemini finds the contexts
     label_stats = LabelStats()
+    segmenter_fallback: str | None = None  # why the decision segmenter's result was not used
     warnings: list[str] = []
     seconds: dict[str, float] = {}
     background_seconds: dict[str, float] = {}
@@ -207,6 +208,10 @@ async def _run_stages(
             overridden=profile_override is not None,
         )
         meta_title = result.title
+
+        def progress(done: int, total: int) -> None:
+            report("extracting", done / total, f"extracting {done}/{total}")
+
         with stage("extracting", "Splitting the book into contexts"):
             # CPU-bound steps run in a thread so the API keeps answering status polls.
             book = await asyncio.to_thread(
@@ -218,10 +223,6 @@ async def _run_stages(
             if not decision:
                 # The hybrid engine uses smaller chunks: more, shorter extraction calls in parallel.
                 chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens if hybrid else None)
-
-                def progress(done: int, total: int) -> None:
-                    report("extracting", done / total, f"extracting {done}/{total}")
-
                 extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
             if not hybrid:
                 extraction = await asyncio.to_thread(
@@ -239,14 +240,22 @@ async def _run_stages(
                 # Gemini Decision fixes the contexts; Haiku writes their words and
                 # each batch is labelled as soon as its words arrive.
                 with stage("segmenting", "Finding contexts", shown_as="extracting"):
-                    contexts = await segmenter.segment(book, meta_title, profile.profile)
-                    sents = segmenter.Sentences.of(book)
-                    rows = segmenter.segment_rows(contexts, sents)
-                    write_atomic(
-                        contexts_path(sha),
-                        json.dumps({**segmenter.run_json(contexts, sents), "profile": profile.profile}),
+                    contexts, rows, segmenter_fallback = await decision_contexts(
+                        book, sha, meta_title, profile.profile
                     )
+                if segmenter_fallback is None:
+                    sents = segmenter.Sentences.of(book)
                     warnings += [f"segmenter: {w}" for w in contexts.tree.warnings]
+                    warnings += [f"segmenter: {w}" for w in segmenter.fallback_warnings(contexts, sents)]
+                else:
+                    # Unusable or failed: the whole book goes to the Haiku segmenter.
+                    decision = False
+                    llm.note_fallback("segmenter")
+                    warnings.append(f"segmenter: the Haiku segmenter split the whole book instead ({segmenter_fallback})")
+                    with stage("fallback_extracting", "Splitting the book into contexts", shown_as="extracting"):
+                        chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens)
+                        extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
+            if decision:
                 with stage("labelling", "Describing and labelling contexts", shown_as="extracting"):
                     pieces, label_stats, undescribed = await describe_and_label(
                         book, index, rows, meta_title, profile.profile, labelled
@@ -368,6 +377,7 @@ async def _run_stages(
             fallbacks=dict(usage.fallbacks),
             unlabelled_segments=label_stats.unlabelled,
             storyline_stretches=storyline_stretches(segments) if hybrid else {},
+            segmenter_fallback=segmenter_fallback,
         ),
         versions=BookVersions(
             prompt_versions=active_prompt_versions(),
@@ -390,6 +400,23 @@ async def _run_stages(
     )
     report("done", 1.0, "Done")
     return output
+
+
+async def decision_contexts(
+    book, sha: str, title: str, profile: ProfileName
+) -> tuple["segmenter.ContextRun | None", list[dict], str | None]:
+    """Run the decision segmenter. Returns (run, segment rows, None), or
+    (run or None, rows, why) when its result cannot be used: it failed (an
+    API error after retries, or any other error) or `segmenter.unusable`
+    says so. Every probability is saved next to the book either way."""
+    try:
+        contexts = await segmenter.segment(book, title, profile)
+        sents = segmenter.Sentences.of(book)
+        rows = segmenter.segment_rows(contexts, sents)
+    except Exception as err:  # noqa: BLE001 - the Haiku segmenter takes over; the reason is recorded
+        return None, [], f"the decision segmenter failed: {type(err).__name__}: {str(err)[:200]}"
+    write_atomic(contexts_path(sha), json.dumps({**segmenter.run_json(contexts, sents), "profile": profile}))
+    return contexts, rows, segmenter.unusable(rows, sum(sents.words))
 
 
 def name_frames(segments: list[BookSegment], characters: list[Character]) -> list[BookSegment]:

@@ -119,7 +119,8 @@ def test_cli_engine_flag_and_no_cache_guard(tmp_path, capsys):
     try:
         assert cli.main(["revalidate", "--engine", "gemini_hybrid"]) == 0
         assert seen == {"engine": "gemini_hybrid", "command": "revalidate"}
-        assert cli.main(["stats"]) == 0 and seen["engine"] == "claude"
+        # Without --engine the CLI uses config.yaml (gemini_hybrid on this branch), not the test pin.
+        assert cli.main(["stats"]) == 0 and seen["engine"] == "gemini_hybrid"
     finally:
         cli._dispatch = original
     # --no-cache with the claude engine would overwrite the demo results: refused before any work.

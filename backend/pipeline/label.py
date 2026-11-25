@@ -8,6 +8,11 @@ time frame, each character's presence / role / emotion, and the evidence
 sentence. A segment whose call is blocked or fails gets one Haiku call
 (`label_segment_v1`) instead. The reader-feeling "why" sentence stays
 generative: one Haiku call per 25 segments (`reader_why_v1`).
+
+A parent segment is labelled on its own sentences only: each segment nested
+in it (a letter, flashback, dream or told story) is replaced by one
+bracketed placeholder line, so the parent's kind, emotions, reader feeling
+and evidence quote describe the parent and not the passage inside it.
 """
 
 import asyncio
@@ -49,6 +54,7 @@ EMOTIONS: tuple[str, ...] = get_args(Emotion)
 CONFIDENCE_FIELDS = ("dominant_emotion", "reader_feeling", "narrative_mode", "kind", "time_frame")
 
 Progress = Callable[[int, int], None]  # (segments done, segments total)
+Line = Sentence | str  # a sentence of the segment, or the placeholder of a nested passage
 
 
 class LabelStats(BaseModel):
@@ -61,14 +67,59 @@ class LabelStats(BaseModel):
 # ---------- questions ----------
 
 
-def segment_input(book_title: str, segment: Segment, sentences: list[Sentence]) -> str:
+def passage_lines(index: Index, segment: Segment, children: list[Segment]) -> list[Line]:
+    """The segment's sentences in reading order, with the sentences of each
+    nested child replaced by one placeholder line at the child's place. A
+    segment that would keep no sentence of its own keeps all of them."""
+    a, b = index.position[segment.start], index.position[segment.end]
+    first_of: dict[int, Segment] = {}  # first hidden position -> the child hidden there
+    hidden: set[int] = set()
+    for child in sorted(children, key=lambda c: index.position[c.start]):
+        c0, c1 = max(a, index.position[child.start]), min(b, index.position[child.end])
+        if c0 > c1 or c0 in hidden:
+            continue
+        first_of[c0] = child
+        hidden.update(range(c0, c1 + 1))
+    if len(hidden) >= b - a + 1:
+        return list(index.sentences[a : b + 1])
+    lines: list[Line] = []
+    for i in range(a, b + 1):
+        if i in first_of:
+            lines.append(placeholder(first_of[i]))
+        if i not in hidden:
+            lines.append(index.sentences[i])
+    return lines
+
+
+def placeholder(child: Segment) -> str:
+    """The one line that stands for a nested passage (wording in the prompt file)."""
+    texts = decision_templates(PROMPT)["nested_placeholders"]
+    return str(texts.get(child.kind) or texts["default"])
+
+
+def own_sentences(lines: list[Line]) -> list[Sentence]:
+    return [line for line in lines if isinstance(line, Sentence)]
+
+
+def segment_input(book_title: str, segment: Segment, lines: list[Line]) -> str:
     """The passage with its sentences numbered from 1. Measured on the API: a
     book-wide ID such as P0412.S3 costs about 9 tokens every time it appears
-    (once here, once more as an evidence option), a short number about 3."""
-    lines = "\n".join(f"[{n}] {s.text}" for n, s in enumerate(sentences, start=1))
+    (once here, once more as an evidence option), a short number about 3.
+    Placeholders of nested passages get no number, so the numbers (and the
+    evidence options) are the segment's own sentences only."""
+    rendered, n = [], 0
+    for line in lines:
+        if isinstance(line, str):
+            rendered.append(line)
+        else:
+            n += 1
+            rendered.append(f"[{n}] {line.text}")
+    note = ""
+    if any(isinstance(line, str) for line in lines):
+        note = str(decision_templates(PROMPT)["nested_note"]["text"]).strip() + "\n\n"
     return (
-        f"Book title: {book_title}\nPassage: {where(segment)}\n\n"
-        f"The passage, each sentence prefixed with its number in brackets:\n{lines}"
+        f"Book title: {book_title}\nPassage: {where(segment)}\n\n{note}"
+        f"The passage, each sentence prefixed with its number in brackets:\n" + "\n".join(rendered)
     )
 
 
@@ -257,8 +308,11 @@ FALLBACK_ANCHORS = {
 
 
 async def label_with_haiku(
-    book_title: str, segment: Segment, sentences: list[Sentence], profile: ProfileName
+    book_title: str, segment: Segment, lines: list[Line], profile: ProfileName
 ) -> Segment:
+    """`lines` as from `passage_lines`: placeholders of nested passages stay
+    in the text, and the evidence comes from the segment's own sentences."""
+    sentences = own_sentences(lines)
     kinds = list(decision_templates(PROMPT)["kinds_by_profile"][profile])
     messages = render_prompt(
         "label_segment",
@@ -267,7 +321,7 @@ async def label_with_haiku(
         book_title=book_title,
         title=segment.title,
         characters=", ".join(c.name for c in segment.characters) or "(none)",
-        text="\n".join(f"[{s.id}] {s.text}" for s in sentences),
+        text="\n".join(line if isinstance(line, str) else f"[{line.id}] {line.text}" for line in lines),
     )
     labels = await llm.call("label", "cheap", messages, FallbackLabels)
     found = {c.name.strip().lower(): c for c in labels.characters}
@@ -311,19 +365,27 @@ async def label_segments(
     book_title: str,
     on_progress: Progress | None = None,
 ) -> tuple[list[Segment], LabelStats]:
-    """Label every segment, in parallel. Never raises for a single segment."""
+    """Label every segment, in parallel. Never raises for a single segment.
+    A segment's nested children must be in `segments` too (the describe
+    batches keep each top-level context with everything nested in it), so a
+    parent is labelled without their sentences."""
     stats = LabelStats()
+    children: dict[str, list[Segment]] = {}
+    for s in segments:
+        if s.parent_id:
+            children.setdefault(s.parent_id, []).append(s)
     haiku = asyncio.Semaphore(claude_concurrency())
     done = 0
 
     async def one(segment: Segment) -> Segment:
         nonlocal done
-        sentences = index.sentences[index.position[segment.start] : index.position[segment.end] + 1]
+        lines = passage_lines(index, segment, children.get(segment.id, []))
+        sentences = own_sentences(lines)
         try:
             try:
                 result = await llm.decide(
                     "label",
-                    segment_input(book_title, segment, sentences),
+                    segment_input(book_title, segment, lines),
                     segment_questions(segment, sentences, profile),
                 )
                 stats.labelled += 1
@@ -332,7 +394,7 @@ async def label_segments(
                 llm.note_fallback("label")
                 try:
                     async with haiku:
-                        labelled = await label_with_haiku(book_title, segment, sentences, profile)
+                        labelled = await label_with_haiku(book_title, segment, lines, profile)
                     stats.fallbacks += 1
                     return labelled
                 except llm.LLMError:

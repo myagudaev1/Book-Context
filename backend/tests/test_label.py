@@ -262,3 +262,127 @@ def test_apply_whys_gives_frames_the_sentence_of_their_strongest_matching_child(
     out = apply_whys([frame, calm, scary, lost], {"c01-01": "Calm why.", "c01-02": "Scary why."})
     assert [s.reader_feeling.why for s in out[:3]] == ["Scary why.", "Calm why.", "Scary why."]
     assert out[3].reader_feeling.why.startswith("The passage leaves")
+
+
+# ---------- a parent is labelled without its nested children ----------
+
+NESTED_BOOK = number_sentences(
+    [
+        Section(
+            title="One",
+            paragraphs=[
+                "Mara sat by the fire in the cold kitchen. The post came late that evening.",
+                "Dear Mara, the ship has sunk and I am alone on the shore tonight. Yours, Tobin.",
+                "She folded the letter and stared into the fire for a long time. Then she went to bed.",
+            ],
+        )
+    ]
+)
+NESTED_INDEX = Index(NESTED_BOOK)
+CHILD_IDS = {"P0002.S1", "P0002.S2"}
+
+
+def nested_pair():
+    parent = seg("w01-01", start="P0001.S1", end="P0003.S2", characters=[local("Mara")])
+    child = seg(
+        "w01-02", start="P0002.S1", end="P0002.S2", characters=[local("Tobin")], kind="letter", parent_id="w01-01"
+    )
+    return parent, child
+
+
+def nested_answer(evidence):
+    def answer(q, shared):
+        if q.key == "evidence":
+            return evidence(q)
+        if q.key == "reader_feeling":
+            return fakes.choice(q, "sadness", 0.6)
+        table = {
+            "intensity": 4.0, "valence": 4.0, "dominant_emotion": "sadness", "narrative_mode": "scene",
+            "kind": "scene", "time_frame": "present", "c0_presence": "on_scene", "c0_role": "main",
+            "c0_emotion": "sadness",
+        }
+        return table[q.key]
+
+    return answer
+
+
+def test_parent_input_replaces_its_nested_letter_with_one_placeholder(monkeypatch):
+    calls = fakes.install(monkeypatch, nested_answer(lambda q: max(q.options, key=int)))
+    asyncio.run(label_segments(NESTED_INDEX, list(nested_pair()), "narrative_fiction", "Test Book"))
+    by_passage = {c["input"].split("Passage: segment ")[1].split()[0]: c for c in calls}
+    parent_input = by_passage["w01-01"]["input"]
+    assert "ship has sunk" not in parent_input and "Yours, Tobin" not in parent_input
+    assert "[a nested letter, see its own context]" in parent_input
+    assert "not part of this passage" in parent_input  # the note that explains the placeholder line
+    # Own sentences are numbered 1..4 around the placeholder, which gets no number.
+    lines = parent_input.split("in brackets:\n")[1].splitlines()
+    assert lines == [
+        "[1] Mara sat by the fire in the cold kitchen.",
+        "[2] The post came late that evening.",
+        "[a nested letter, see its own context]",
+        "[3] She folded the letter and stared into the fire for a long time.",
+        "[4] Then she went to bed.",
+    ]
+    evidence = next(q for q in by_passage["w01-01"]["questions"] if q.key == "evidence")
+    assert sorted(evidence.options, key=int) == ["1", "2", "3", "4"]
+    # The child itself is labelled on its own text, with no placeholder.
+    child_input = by_passage["w01-02"]["input"]
+    assert "[1] Dear Mara, the ship has sunk and I am alone on the shore tonight." in child_input
+    assert "nested" not in child_input and "fire" not in child_input
+
+
+@pytest.mark.parametrize("pick", range(4))
+def test_parent_evidence_quote_never_comes_from_a_child(monkeypatch, pick):
+    fakes.install(monkeypatch, nested_answer(lambda q: sorted(q.options, key=int)[pick % len(q.options)]))
+    labelled, _ = asyncio.run(label_segments(NESTED_INDEX, list(nested_pair()), "narrative_fiction", "Test Book"))
+    parent = next(s for s in labelled if s.id == "w01-01")
+    child_text = " ".join(s.text for s in NESTED_INDEX.sentences if s.id in CHILD_IDS)
+    own = [s.text for s in NESTED_INDEX.sentences if s.id not in CHILD_IDS]
+    assert parent.evidence_quote in own and parent.evidence_quote not in child_text
+
+
+def test_parent_without_children_in_the_batch_keeps_all_its_sentences(monkeypatch):
+    calls = fakes.install(monkeypatch, nested_answer(lambda q: "1"))
+    parent, _ = nested_pair()
+    asyncio.run(label_segments(NESTED_INDEX, [parent], "narrative_fiction", "Test Book"))
+    assert "ship has sunk" in calls[0]["input"] and "nested" not in calls[0]["input"]
+
+
+def test_placeholder_names_the_kind_of_the_nested_passage():
+    parent, child = nested_pair()
+    lines = label.passage_lines(NESTED_INDEX, parent, [child.model_copy(update={"kind": "flashback"})])
+    assert "[a nested flashback, see its own context]" in lines
+    lines = label.passage_lines(NESTED_INDEX, parent, [child.model_copy(update={"kind": "scene"})])
+    assert "[a nested passage, see its own context]" in lines
+
+
+def test_a_parent_made_only_of_its_child_keeps_its_sentences():
+    parent, child = nested_pair()
+    whole = child.model_copy(update={"start": parent.start, "end": parent.end})
+    lines = label.passage_lines(NESTED_INDEX, parent, [whole])
+    assert all(not isinstance(line, str) for line in lines) and len(lines) == len(NESTED_INDEX.sentences)
+
+
+def test_haiku_fallback_for_a_parent_sees_the_placeholder_and_keeps_its_own_evidence(monkeypatch):
+    async def failing(stage, shared_input, questions):
+        raise llm.DecisionBlocked("blocked")
+
+    texts = []
+
+    async def fake_call(stage, role, messages, schema):
+        texts.append(messages[-1]["content"])
+        return FallbackLabels(
+            narrative_mode="scene", kind="scene", time_frame="present", intensity=3, valence=-2,
+            dominant_emotion="sadness", reader_primary="sadness",
+            characters=[{"name": "Mara", "presence": "on_scene", "role": "main"}],
+            evidence_sentence_id="P0002.S1",  # a sentence of the child: not allowed for the parent
+        )
+
+    monkeypatch.setattr(llm, "decide", failing)
+    monkeypatch.setattr(llm, "call", fake_call)
+    parent, _ = nested_pair()
+    labelled, _ = asyncio.run(label_segments(NESTED_INDEX, [parent, nested_pair()[1]], "narrative_fiction", "Test Book"))
+    parent_text = next(t for t in texts if "[P0001.S1]" in t)
+    assert "[a nested letter, see its own context]" in parent_text and "[P0002.S1]" not in parent_text
+    labelled_parent = next(s for s in labelled if s.id == "w01-01")
+    assert labelled_parent.evidence_quote == "Mara sat by the fire in the cold kitchen."

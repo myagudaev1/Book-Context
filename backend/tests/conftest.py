@@ -3,7 +3,19 @@
 import pytest
 
 from backend import llm
+from backend.config import use_engine, use_segmenter
 from backend.schemas import RawBook, RawParagraph
+
+
+@pytest.fixture(autouse=True)
+def engine_claude_unless_chosen():
+    """config.yaml on branch gemini-decision defaults to the full Gemini
+    pipeline (engine gemini_hybrid, segmenter decision). A test that does not
+    choose an engine or segmenter itself runs with engine claude and segmenter
+    haiku, which is what it was written for. test_decide checks the config
+    default (with `use_engine(None)`, which reads config.yaml)."""
+    with use_engine("claude"), use_segmenter("haiku"):
+        yield
 
 
 @pytest.fixture(autouse=True)

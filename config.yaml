@@ -21,7 +21,9 @@ prompt_versions:
 # claude:        every stage uses the Claude models above (the demo-v1 behaviour).
 # gemini_hybrid: closed-set classification goes to the Gemini Decisions API;
 #                Claude writes only the words (titles, summaries, names, trailer).
-engine: claude
+# Branch gemini-decision: the full Gemini pipeline is the default. Branch main
+# and tag demo-v1 keep engine claude.
+engine: gemini_hybrid
 # Parallel Claude calls with engine gemini_hybrid. Extraction time is the number
 # of waves times the slowest chunk, so the hybrid engine runs all chunks of a
 # normal book at once (a 75k-word book is about 30 chunks of 4,000 tokens). Measured account limits (Haiku and Sonnet): 5M input and
@@ -36,7 +38,7 @@ hybrid_chunk_tokens: 4000
 # haiku    = extract_v4 decides boundaries and nesting (the Phase A behaviour);
 # decision = Gemini Decision answers closed questions about where contexts may
 #            change, code builds the contexts, Haiku only writes their words.
-segmenter: haiku
+segmenter: decision
 segmenter_settings:
   window_tokens: 6000        # text each pass-1 window owns
   context_tokens: 300        # read-only text shown before and after each window
@@ -47,7 +49,7 @@ segmenter_settings:
   min_cut_gap: 4             # pass 1: at least 4 sentences between cuts (a short letter or flashback keeps both ends)
   excerpt_tokens: 400        # pass 2 rounds after the first show long drafts as their first and last ~400 tokens
   sentence_end_options: 10   # sentences offered by the sentence-level passage-end question
-  describe_tokens: 4000      # text per Haiku describe call (B2: Haiku writes the words of fixed contexts)
+  describe_tokens: 2000      # text per Haiku describe call (B2: Haiku writes the words of fixed contexts)
   min_context_words: 60      # smaller contexts merge into a neighbour (embedded passages excepted)
   max_context_words: 2500    # larger contexts get the pass 2 split check; shorter embedded passages become one context
   thresholds:
@@ -80,7 +82,7 @@ hybrid_prompt_versions:
   extract: v4
   decision_front_matter: v1
   decision_profile: v1
-  decision_segment: v3
+  decision_segment: v4
   label_segment: v1
   reader_why: v1
   decision_merge: v2
