@@ -66,9 +66,16 @@ def segment_input(book_title: str, segment: Segment, sentences: list[Sentence]) 
     (once here, once more as an evidence option), a short number about 3."""
     lines = "\n".join(f"[{n}] {s.text}" for n, s in enumerate(sentences, start=1))
     return (
-        f"Book title: {book_title}\nPassage title: {segment.title}\n\n"
+        f"Book title: {book_title}\nPassage: {where(segment)}\n\n"
         f"The passage, each sentence prefixed with its number in brackets:\n{lines}"
     )
+
+
+def where(segment: Segment) -> str:
+    """How questions name the segment: ID and position, never the title. The
+    title is written by Haiku and differs between runs, and anything in a
+    question moves the probabilities."""
+    return f"segment {segment.id} at {round(segment.position_start * 100)}%"
 
 
 def describe(character: SegmentCharacter) -> str:
@@ -81,24 +88,25 @@ def describe(character: SegmentCharacter) -> str:
         "animal": "the animal",
         "persona": "the figure",
         "author": "the author",
-    }.get(character.type, "the person")
+    }.get(character.type, "")
     aliases = [a for a in character.aliases_seen if a.strip() and a.strip().lower() != character.name.lower()][:2]
     also = f" ({', '.join(repr(a) for a in aliases)})" if aliases else ""
-    return f"{kind} '{character.name}'{also}"
+    return f"{kind} '{character.name}'{also}".strip()
 
 
 def evidence_options(sentences: list[Sentence]) -> dict[str, str]:
     """Option id = the sentence's number in the shared input, with an empty
     description: the text is already in the shared input, and repeating it (or
     even "sentence P0412.S3") costs about as many tokens as the passage itself.
-    Over the option limit: drop sentences under 5 words, then sample evenly to 200."""
+    Sentences under 5 words ("Yes.", "He nodded.") are never offered when at
+    least two longer ones exist: they make poor quotes and each option costs
+    tokens. Still over the option limit: sample evenly to 200."""
     numbered = list(enumerate(sentences, start=1))
+    longer = [(n, s) for n, s in numbered if len(s.text.split()) >= MIN_EVIDENCE_WORDS]
+    numbered = longer if len(longer) >= 2 else numbered
     if len(numbered) > MAX_EVIDENCE_OPTIONS:
-        longer = [(n, s) for n, s in numbered if len(s.text.split()) >= MIN_EVIDENCE_WORDS]
-        numbered = longer if len(longer) >= 2 else numbered
-        if len(numbered) > EVIDENCE_SAMPLE:
-            step = len(numbered) / EVIDENCE_SAMPLE
-            numbered = [numbered[int(i * step)] for i in range(EVIDENCE_SAMPLE)]
+        step = len(numbered) / EVIDENCE_SAMPLE
+        numbered = [numbered[int(i * step)] for i in range(EVIDENCE_SAMPLE)]
     return {str(n): "" for n, _ in numbered}
 
 
@@ -107,27 +115,27 @@ def segment_questions(segment: Segment, sentences: list[Sentence], profile: Prof
     emotions = {str(k): str(v) for k, v in templates["emotions"].items()}
     bare_emotions = dict.fromkeys(emotions, "")  # per character: the names are enough
     kinds = list(templates["kinds_by_profile"][profile])
-    title = segment.title
+    title = where(segment)  # fills {{where}} in every question
     intensity = "intensity_expository" if profile == "expository" else "intensity_fiction"
     questions = [
-        build_question(PROMPT, intensity, "intensity", title=title),
-        build_question(PROMPT, "valence", "valence", title=title),
-        build_question(PROMPT, "dominant_emotion", "dominant_emotion", options=emotions, title=title),
-        build_question(PROMPT, "reader_feeling", "reader_feeling", options=emotions, title=title),
-        build_question(PROMPT, "narrative_mode", "narrative_mode", title=title),
-        build_question(PROMPT, "kind", "kind", only=kinds, title=title),
-        build_question(PROMPT, "time_frame", "time_frame", title=title),
+        build_question(PROMPT, intensity, "intensity", where=title),
+        build_question(PROMPT, "valence", "valence", where=title),
+        build_question(PROMPT, "dominant_emotion", "dominant_emotion", options=bare_emotions, where=title),
+        build_question(PROMPT, "reader_feeling", "reader_feeling", options=emotions, where=title),
+        build_question(PROMPT, "narrative_mode", "narrative_mode", where=title),
+        build_question(PROMPT, "kind", "kind", only=kinds, where=title),
+        build_question(PROMPT, "time_frame", "time_frame", where=title),
     ]
     for n, character in enumerate(segment.characters):
         who = describe(character)
         questions += [
-            build_question(PROMPT, "presence", f"c{n}_presence", who=who, title=title),
-            build_question(PROMPT, "role", f"c{n}_role", who=who, title=title),
-            build_question(PROMPT, "character_emotion", f"c{n}_emotion", options=bare_emotions, who=who, title=title),
+            build_question(PROMPT, "presence", f"c{n}_presence", who=who, where=title),
+            build_question(PROMPT, "role", f"c{n}_role", who=who, where=title),
+            build_question(PROMPT, "character_emotion", f"c{n}_emotion", options=bare_emotions, who=who, where=title),
         ]
     options = evidence_options(sentences)
     if len(options) >= 2:  # a choice needs two options; one sentence is its own evidence
-        questions.append(build_question(PROMPT, "evidence", "evidence", options=options, title=title))
+        questions.append(build_question(PROMPT, "evidence", "evidence", options=options, where=title))
     return questions
 
 
@@ -190,7 +198,11 @@ def apply_answers(segment: Segment, sentences: list[Sentence], answers: dict[str
             ),
             "reader_feeling": ReaderFeeling(
                 primary=reader[0][0],
-                secondary=second_name if second_p > threshold("secondary") else None,
+                # A clear second feeling, or a near tie with the first: then the
+                # order of the two is noise and both are kept.
+                secondary=second_name
+                if second_p > threshold("secondary") or reader[0][1] - second_p <= threshold("near_tie")
+                else None,
                 why="",
             ),
             "evidence_quote": quote_from(chosen),

@@ -37,7 +37,7 @@ def run(monkeypatch, picks, count=4):
     monkeypatch.setattr(llm, "call", names_call(count))
 
     def answer(q, shared):
-        sid = next(i for i in IDS if f"id {i}," in q.text)
+        sid = next(i for i in IDS if f"id {i} " in q.text)
         pick = picks[sid]
         return pick(q) if callable(pick) else pick
 
@@ -54,7 +54,7 @@ def test_one_names_call_and_one_decision_call(monkeypatch):
     questions = calls[0]["questions"]
     assert len(questions) == 8
     assert all(set(q.options) == {"T1", "T2", "T3", "other"} and q.catch_all == "other" for q in questions)
-    assert 'titled "Title c01-03"' in questions[2].text
+    assert "id c01-03 (at position 0.25" in questions[2].text and "Title c01-03" not in questions[2].text
     assert [st.name for st in storylines] == ["Thread 1", "Thread 2", "Thread 3"]
     assert [st.id for st in storylines] == ["st01", "st02", "st03"]
     assert storylines[0].segment_ids == ["c01-01", "c01-02", "c01-05"]
@@ -142,7 +142,7 @@ def test_too_few_named_threads_are_asked_for_again_once(monkeypatch):
 
     monkeypatch.setattr(llm, "call", fake_call)
     picks = dict(zip(IDS, ["T1", "T1", "T2", "T2", "T1", "T3", "T3", "T2"]))
-    fakes.install(monkeypatch, lambda q, shared: picks[next(i for i in IDS if f"id {i}," in q.text)])
+    fakes.install(monkeypatch, lambda q, shared: picks[next(i for i in IDS if f"id {i} " in q.text)])
     storylines, _ = asyncio.run(assign_storylines(SEGMENTS, [], "Test", "narrative_fiction", "Storylines"))
     assert len(asked) == 2 and "You named 2 threads" in asked[1][-1]["content"]
     assert len(storylines) == 3

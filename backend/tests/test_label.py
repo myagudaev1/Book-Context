@@ -69,12 +69,15 @@ def test_one_decision_call_per_segment_with_self_contained_questions(monkeypatch
     run_labels([seg("c01-01"), seg("c01-02", start="P0002.S1", end="P0002.S1", characters=[])])
     assert len(calls) == 2 and {c["stage"] for c in calls} == {"label"}
     first = next(c for c in calls if len(c["questions"]) > 8)
-    assert "[1] Mara opened the door." in first["input"] and "P0001" not in first["input"] and "Passage title: The dark hall" in first["input"]
+    assert "[1] Mara opened the door." in first["input"] and "P0001" not in first["input"]
+    assert "Passage: segment c01-01 at 0%" in first["input"] and "The dark hall" not in first["input"]
     keys = [q.key for q in first["questions"]]
     assert keys[:7] == ["intensity", "valence", "dominant_emotion", "reader_feeling", "narrative_mode", "kind", "time_frame"]
     assert "c2_emotion" in keys and keys[-1] == "evidence"
     by_key = {q.key: q for q in first["questions"]}
-    assert all('"The dark hall"' in q.text for q in first["questions"])  # every question names the passage
+    # Every question names the passage by ID and position; the run-dependent title is never used.
+    assert all("(segment c01-01 at 0%)" in q.text for q in first["questions"])
+    assert not any("dark hall" in q.text.lower() for q in first["questions"])
     assert "'Tobin'" in by_key["c1_presence"].text
     assert "about the reader, not about the characters" in by_key["reader_feeling"].text
     assert len(by_key["intensity"].levels) == 10 and len(by_key["valence"].levels) == 11
@@ -82,9 +85,11 @@ def test_one_decision_call_per_segment_with_self_contained_questions(monkeypatch
     assert set(by_key["c0_presence"].options) == {"on_scene", "mentioned", "remote", "absent"}
     assert by_key["c0_presence"].catch_all == "absent"
     assert len(by_key["c0_emotion"].options) == 13 and by_key["c0_emotion"].catch_all == "no_clear_emotion"
-    assert by_key["evidence"].options == {"1": "", "2": "", "3": "", "4": ""}  # sentence numbers, no text
+    # Sentence numbers, no text; the two sentences under 5 words are not offered.
+    assert by_key["evidence"].options == {"2": "", "4": ""}
     assert set(by_key["c0_emotion"].options.values()) == {"", "no clear feeling shown"}
-    assert all(by_key["dominant_emotion"].options.values())  # passage-level emotions keep descriptions
+    assert all(by_key["reader_feeling"].options.values())  # described once, where it matters most
+    assert not any(by_key["dominant_emotion"].options.values())
     # A one-sentence segment has no evidence question: the sentence is the evidence.
     other = next(c for c in calls if c is not first)
     assert "evidence" not in [q.key for q in other["questions"]]
@@ -120,6 +125,26 @@ def test_secondary_needs_more_than_the_threshold(monkeypatch):
     assert labelled.reader_feeling.secondary is None
 
 
+def test_near_tie_always_keeps_the_second_reader_feeling(monkeypatch):
+    def near_tie(q, shared):
+        if q.key == "reader_feeling":
+            return fakes.choice(q, "suspense", 0.22, second="fear", p2=0.18)  # below 0.25 but within 0.05
+        return answer(q, shared)
+
+    fakes.install(monkeypatch, near_tie)
+    (labelled,), _ = run_labels([seg()])
+    assert (labelled.reader_feeling.primary, labelled.reader_feeling.secondary) == ("suspense", "fear")
+
+    def clear_winner(q, shared):
+        if q.key == "reader_feeling":
+            return fakes.choice(q, "suspense", 0.30, second="fear", p2=0.24)  # 0.06 apart and below 0.25
+        return answer(q, shared)
+
+    fakes.install(monkeypatch, clear_winner)
+    (labelled,), _ = run_labels([seg()])
+    assert labelled.reader_feeling.secondary is None
+
+
 def test_kind_options_follow_the_profile():
     sentences = INDEX.sentences
     fiction = {q.key: q for q in segment_questions(seg(), sentences, "narrative_fiction")}
@@ -138,7 +163,10 @@ def test_evidence_options_are_capped_for_very_long_segments():
     assert not any((int(n) - 1) % 3 == 0 for n in options)  # the short "Yes." sentences were dropped
     assert list(options)[0] == "2" and [int(n) for n in options] == sorted(int(n) for n in options)
     few = [Sentence(id=f"P{n:04d}.S1", text="Yes.") for n in range(255)]
-    assert len(evidence_options(few)) == 255  # at the limit: untouched
+    assert len(evidence_options(few)) == 255  # nothing longer to prefer, and at the limit: untouched
+    mixed = [Sentence(id="P1.S1", text="No."), Sentence(id="P1.S2", text="She read his letter twice over."),
+             Sentence(id="P1.S3", text="Then she burned it in the grate.")]
+    assert evidence_options(mixed) == {"2": "", "3": ""}
 
 
 def test_quote_window():

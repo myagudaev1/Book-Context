@@ -41,6 +41,7 @@ decision:
   thresholds:
     front_matter: 0.5
     secondary: 0.25
+    near_tie: 0.05       # top two reader feelings this close: the second is always kept
     same_character: 0.5
     spoiler: 0.5
 # Used only with engine gemini_hybrid: extra prompts and overrides of prompt_versions.
@@ -49,11 +50,11 @@ hybrid_prompt_versions:
   extract: v4
   decision_front_matter: v1
   decision_profile: v1
-  decision_segment: v2
+  decision_segment: v3
   label_segment: v1
   reader_why: v1
   decision_merge: v2
   describe_characters: v1
   storylines_names: v1
-  decision_storyline: v1
-  decision_trailer: v1
+  decision_storyline: v2
+  decision_trailer: v2

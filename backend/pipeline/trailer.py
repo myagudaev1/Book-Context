@@ -395,11 +395,14 @@ async def select_without_spoilers(
         if not unchecked:
             break
         shared = "Candidate passages for a book trailer, one JSON object per line:\n" + "\n".join(
-            json.dumps({"id": s.id, "title": s.title, "summary": s.summary, "quote": s.evidence_quote}, ensure_ascii=False)
+            json.dumps(
+                {"id": s.id, "position": _percent(s), "title": s.title, "summary": s.summary, "quote": s.evidence_quote},
+                ensure_ascii=False,
+            )
             for s in unchecked
         )
         questions = [
-            build_question("decision_trailer", "spoiler", f"c{n}", segment=s.id, title=s.title)
+            build_question("decision_trailer", "spoiler", f"c{n}", segment=s.id, position=_percent(s))
             for n, s in enumerate(unchecked)
         ]
         try:
@@ -418,6 +421,10 @@ async def select_without_spoilers(
             return clean if len(clean) >= MIN_PICKS else picks
         picks = again
     return [pick for pick in picks if pick[0].id not in excluded] or picks
+
+
+def _percent(segment: BookSegment) -> str:
+    return f"{round(segment.position_start * 100)}%"
 
 
 def script_text(script: TrailerScript) -> str:

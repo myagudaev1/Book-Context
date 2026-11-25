@@ -161,7 +161,7 @@ decision:
   concurrency: 16             # its own semaphore
   rpm: 1000                   # simple requests-per-minute limiter
   max_tokens_per_call: 240000 # API limit 262,144 including all questions
-  thresholds: {front_matter: 0.5, secondary: 0.25, same_character: 0.5, spoiler: 0.5}
+  thresholds: {front_matter: 0.5, secondary: 0.25, near_tie: 0.05, same_character: 0.5, spoiler: 0.5}
 hybrid_concurrency: 32        # parallel Claude calls with gemini_hybrid; `concurrency` stays for engine claude
 hybrid_chunk_tokens: 4000     # chunk size with gemini_hybrid; `chunk_tokens` stays for engine claude
 hybrid_prompt_versions:       # extra prompts and overrides, used and hashed only with gemini_hybrid

@@ -47,7 +47,7 @@ def decision_answer(q, shared):
     if q.key in ("pov", "genre"):
         return {"pov": "third_person", "genre": "literary fiction"}[q.key]
     if q.key == "intensity":
-        return float(int(shared.split("Passage title: Part ")[1][0]) + 1)  # Part n -> intensity n + 2
+        return float(int(shared.split("Passage: segment ")[1].split(" at ")[0][-1]) + 1)  # c01-0n -> intensity n + 2
     if q.key == "valence":
         return 5.0
     if q.key in ("dominant_emotion", "reader_feeling") or q.key.endswith("_emotion"):
@@ -63,7 +63,7 @@ def decision_answer(q, shared):
     if q.key == "evidence":
         return "1"
     if q.options and "T1" in q.options:  # storyline assignment: by segment number
-        number = int(q.text.split("titled \"Part ")[1][0])
+        number = int(q.text.split("with id ")[1].split(" ")[0][-1])  # c01-0n
         return f"T{(number + 1) // 2}"
     if q.key[0] == "p" and q.key[1:].isdigit():
         return 0.05  # character merge: Anna and Boris are two people

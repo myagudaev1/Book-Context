@@ -299,7 +299,10 @@ async def decide_storylines(
     threads = "\n".join(f"{key}: {text}" for key, text in options.items())
     shared = f"Book title: {title}\n\nThreads of this book:\n{threads}\n\nSegments, one JSON object per line:\n{lines}"
     questions = [
-        build_question("decision_storyline", "thread", f"s{n}", options=options, segment=s.id, title=s.title)
+        build_question(
+            "decision_storyline", "thread", f"s{n}", options=options,
+            segment=s.id, position=str(round(s.position_start, 3)),  # the `pos` of the segment's line
+        )
         for n, s in enumerate(real)
     ]
     answers = (await llm.decide("storylines", shared, questions)).answers

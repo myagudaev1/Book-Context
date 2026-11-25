@@ -34,7 +34,7 @@ def test_spoiler_candidates_are_dropped_and_replaced(monkeypatch):
 
     def answer(q, shared):
         if q.key.startswith("c"):
-            return 0.9 if f"id {spoiler}," in q.text else 0.1
+            return 0.9 if f"id {spoiler} " in q.text else 0.1
         return 0.05 if q.key == "ending" else 0.9
 
     decisions = fakes.install(monkeypatch, answer)
