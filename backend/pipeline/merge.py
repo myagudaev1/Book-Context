@@ -337,6 +337,7 @@ TITLE_WORDS = {
 FUZZY_SAME = 85  # rapidfuzz ratio on normalized names
 TYPE_GROUP = {"group": "group", "animal": "animal"}  # every other type is a person
 DESCRIBED = 8  # characters that get a generated description
+CO_SCENE_TOLERANCE = 0.1  # share of the rarer name's scenes that two names of one person may share
 TOP_PAIRED = 30  # the most frequent names are all compared with each other: 30 * 29 / 2 = 435 pairs
 SUMMARIES_PER_ENTRY = 2
 
@@ -417,8 +418,14 @@ def join_pairs(
     scored: list[tuple[str, str, float]], entries: dict[str, dict], on_scene: dict[str, set[str]], cutoff: float
 ) -> list[list[str]]:
     """Union-find over the accepted pairs, most probable first. A join is
-    refused when the two clusters hold names that are both on scene in one
-    segment (two people in one room are not one person) or a NEVER_MERGE pair.
+    refused for a NEVER_MERGE pair, and when the two clusters are on scene
+    together too often: two people who share scenes are not one person.
+
+    "Too often" is more than CO_SCENE_TOLERANCE of the rarer cluster's scenes.
+    A single shared scene cannot be a hard veto, because the extractor now and
+    then lists one person twice in a segment ("Victor" and "Frankenstein",
+    "Creature" and "the creature"), and one such slip would keep a main
+    character split in two for the whole book.
     Returns the clusters (lists of normalized names), in entry order."""
     parent = {norm: norm for norm in entries}
     members = {norm: [norm] for norm in entries}
@@ -436,7 +443,10 @@ def join_pairs(
         ra, rb = find(a), find(b)
         if ra == rb:
             continue
-        if scenes[ra] & scenes[rb] or _never_merge(members[ra] + members[rb]):
+        shared = len(scenes[ra] & scenes[rb])
+        if shared > CO_SCENE_TOLERANCE * min(len(scenes[ra]), len(scenes[rb])):
+            continue
+        if _never_merge(members[ra] + members[rb]):
             continue
         parent[rb] = ra
         members[ra] += members.pop(rb)

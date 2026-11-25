@@ -241,3 +241,15 @@ def test_descriptions_use_only_summaries_of_segments_where_the_character_is_on_s
     characters = asyncio.run(describe_characters(merged, local_map, resolved, "Test", "narrative_fiction"))
     assert seen == {"Victor": ["Summary 1.", "Summary 2.", "Summary 3."], "William": ["Summary 2."]}
     assert {c.name: c.description for c in characters} == {"Victor": "Someone.", "William": "Someone.", "Elizabeth": ""}
+
+
+def test_one_double_listing_does_not_keep_a_main_character_split():
+    """The extractor listed "Victor" and "Frankenstein" together in 2 of 26 scenes:
+    still one person. Names that share most of their scenes stay two people."""
+    segments = book(*[["Victor"] for _ in range(30)], *[["Frankenstein"] for _ in range(24)],
+                    ["Victor", "Frankenstein"], ["Victor", "Frankenstein"],
+                    ["Felix", "Agatha"], ["Felix", "Agatha"], ["Felix"], ["Agatha"])
+    entries = local_entries(segments)
+    on_scene = _on_scene_segments(segments)
+    clusters = join_pairs([("victor", "frankenstein", 0.9), ("felix", "agatha", 0.9)], entries, on_scene, 0.5)
+    assert sorted(map(sorted, clusters)) == [["agatha"], ["felix"], ["frankenstein", "victor"]]
