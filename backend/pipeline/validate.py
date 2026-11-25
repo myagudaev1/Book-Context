@@ -77,6 +77,16 @@ def validate_and_join(
     argument book has no stories told inside stories, and the extractor's
     narrative levels there only mark the author's voice versus a foreword."""
     index = Index(book)
+    segments, failed, dropped = validate_chunks(index, chunks, extractions)
+    return finish_extraction(index, segments, failed, dropped, frames)
+
+
+def validate_chunks(
+    index: Index, chunks: list[Chunk], extractions: dict[str, ChunkExtraction | None]
+) -> tuple[list[Segment], list[str], int]:
+    """First half: per-chunk checks and the joins across chunk borders.
+    Returns (segments, failed chunk ids, dropped count). With engine
+    gemini_hybrid the label stage runs between this and `finish_extraction`."""
     segments: list[Segment] = []
     failed: list[str] = []
     dropped = 0
@@ -89,6 +99,13 @@ def validate_and_join(
         _join_boundary(index, segments, kept)
         segments.extend(kept)
         dropped += lost
+    return segments, failed, dropped
+
+
+def finish_extraction(
+    index: Index, segments: list[Segment], failed: list[str], dropped: int, frames: bool = True
+) -> BookExtraction:
+    """Second half: merge over-split siblings, build narrative frames, count quotes."""
     segments = merge_small_siblings(index, segments)
     if frames:
         segments = build_frames(segments)

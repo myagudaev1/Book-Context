@@ -221,6 +221,75 @@ class ChunkExtraction(BaseModel):
     segments: list[ExtractedSegment]
 
 
+class SlimCharacter(BaseModel):
+    """A character as returned by the slim extraction (engine gemini_hybrid)."""
+
+    name: str = Field(min_length=1, max_length=80)
+    aliases_seen: list[str] = []
+    type: CharacterType = "character"
+
+
+class SlimSegment(BaseModel):
+    """One segment from `extract_v4`: boundaries and words only. The labels
+    (emotions, mode, kind, time frame, presence, quote) come from the label stage."""
+
+    local_id: str
+    start: str
+    end: str
+    parent_local_id: str | None = None
+    continues_previous: bool = False
+    narrator: str = Field(default="omniscient", min_length=1, max_length=80)
+    narrative_level: int = Field(default=0, ge=0, le=2)
+    location: str | None = Field(default=None, max_length=120)
+    title: str = Field(max_length=120)
+    summary: str = Field(max_length=400)
+    characters: list[SlimCharacter] = []
+    storyline_hint: str = Field(default="", max_length=120)
+
+    def to_extracted(self) -> ExtractedSegment:
+        """Full shape with neutral placeholder labels, so the same validation
+        and joining code serves both engines. `labelled` stays False until the
+        label stage has replaced the placeholders."""
+        return ExtractedSegment(
+            **self.model_dump(exclude={"characters"}),
+            narrative_mode="scene",
+            kind="scene",
+            time_frame="present",
+            characters=[
+                SegmentCharacter(**c.model_dump(), presence="on_scene", role="supporting") for c in self.characters
+            ],
+            emotional_level=EmotionalLevel(intensity=1, valence=0, dominant_emotion="curiosity"),
+            reader_feeling=ReaderFeeling(primary="curiosity", why=""),
+            evidence_quote="",
+            confidence=0.5,
+        )
+
+
+class SlimChunkExtraction(BaseModel):
+    segments: list[SlimSegment]
+
+    def to_extraction(self) -> ChunkExtraction:
+        return ChunkExtraction(segments=[segment.to_extracted() for segment in self.segments])
+
+
+class SegmentDecision(BaseModel):
+    """Top probabilities of a segment's Decision labels (engine gemini_hybrid).
+    For evaluation only; the frontend ignores it."""
+
+    source: Literal["decision", "haiku_fallback", "unlabelled"] = "decision"
+    intensity: float | None = None  # probability of the chosen level
+    intensity_score: float | None = None  # raw probability-weighted score, 1 to 10
+    valence: float | None = None
+    valence_score: float | None = None  # raw score, -5 to +5
+    dominant_emotion: float | None = None
+    reader_feeling: float | None = None
+    reader_feeling_second: float | None = None
+    narrative_mode: float | None = None
+    kind: float | None = None
+    time_frame: float | None = None
+    evidence: float | None = None
+
+
 class Segment(BaseModel):
     """A validated segment with a book-wide ID (`c07-03`). Characters still
     carry local names; the merge phase maps them to global character IDs."""
@@ -250,6 +319,7 @@ class Segment(BaseModel):
     quote_found: bool = True
     continues_previous: bool = False  # still unjoined: the previous chunk failed or did not match
     joined_from: list[str] = []  # chunk-crossing pieces merged into this segment
+    decision: SegmentDecision | None = None  # gemini_hybrid only: label probabilities
 
 
 class BookExtraction(BaseModel):

@@ -14,9 +14,9 @@ import asyncio
 from typing import Callable
 
 from backend import llm
-from backend.config import load_config, prompt_blocks, render_prompt
+from backend.config import active_engine, load_config, prompt_blocks, render_prompt
 from backend.pipeline.chunk import chunk_text
-from backend.schemas import Chunk, ChunkExtraction, NumberedBook, ProfileName
+from backend.schemas import Chunk, ChunkExtraction, NumberedBook, ProfileName, SlimChunkExtraction
 
 Progress = Callable[[int, int], None]  # (chunks done, chunks total)
 
@@ -61,6 +61,10 @@ async def extract_chunk(
         chunk_id=chunk.id,
         text=body,
     )
+    if active_engine() == "gemini_hybrid":
+        # extract_v4: boundaries and words only; labels are added by pipeline/label.py.
+        slim = await llm.call("extract", "cheap", messages, SlimChunkExtraction)
+        return slim.to_extraction()
     return await llm.call("extract", "cheap", messages, ChunkExtraction)
 
 

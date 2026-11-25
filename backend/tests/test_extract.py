@@ -104,3 +104,57 @@ def test_out_of_range_scores_are_rejected_by_the_schema():
     data["reader_feeling"]["primary"] = "nostalgia"  # not in the fixed emotion list
     with pytest.raises(ValidationError):
         ChunkExtraction.model_validate({"segments": [data]})
+
+# ---------- engine gemini_hybrid: slim extraction (extract_v4) ----------
+
+
+def test_hybrid_extraction_uses_the_slim_schema_and_prompt(monkeypatch):
+    from backend.config import use_engine
+    from backend.pipeline.validate import validate_and_join
+    from backend.schemas import SlimChunkExtraction
+
+    prompts: list[str] = []
+
+    async def fake_call(stage, role, messages, schema):
+        assert stage == "extract" and role == "cheap" and schema is SlimChunkExtraction
+        prompts.append(messages[0]["content"])
+        full = fake_reply(messages).segments[0]
+        return SlimChunkExtraction.model_validate(
+            {
+                "segments": [
+                    {
+                        "local_id": full.local_id, "start": full.start, "end": full.end,
+                        "title": "A stretch", "summary": "Things happen.",
+                        "characters": [{"name": "Mara", "aliases_seen": ["she"], "type": "character"}],
+                        "storyline_hint": "the road",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(llm, "call", fake_call)
+    with use_engine("gemini_hybrid"):
+        results = asyncio.run(extract_chunks(BOOK, CHUNKS, "narrative_fiction", "Test"))
+    # The slim prompt does not ask for the labels the Decision stage provides.
+    for word in ("emotional_level", "reader_feeling", "evidence_quote", "narrative_mode", "time_frame", "presence"):
+        assert word not in prompts[0]
+    assert "continues_previous" in prompts[0] and "parent_local_id" in prompts[0]
+    # The same validation and joining code accepts the converted segments.
+    assert all(isinstance(r, ChunkExtraction) for r in results.values())
+    extraction = validate_and_join(BOOK, CHUNKS, results)
+    first = extraction.segments[0]  # the small placeholder-labelled pieces merge into one
+    assert (first.start, first.end) == (CHUNKS[0].start, CHUNKS[-1].end)
+    assert first.characters[0].name == "Mara" and first.evidence_quote == ""
+    assert first.decision is None
+
+
+def test_slim_prompt_keeps_every_profile_block():
+    from typing import get_args
+
+    from backend.config import prompt_blocks, use_engine
+    from backend.schemas import ProfileName
+
+    with use_engine("gemini_hybrid"):
+        blocks = prompt_blocks("extract")
+    assert set(blocks) == set(get_args(ProfileName))
+    assert not any("Intensity anchors" in block for block in blocks.values())
