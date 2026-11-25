@@ -38,6 +38,7 @@ class SegmenterConfig(BaseModel):
     min_cut_gap: int = 4  # pass 1: at least this many sentences between cuts (embedded passages excepted)
     excerpt_tokens: int = 400  # pass 2 rounds after the first show longer drafts as their first and last ~400 tokens
     sentence_end_options: int = 10  # sentences offered by the sentence-level passage-end question
+    describe_tokens: int = 4000  # text per Haiku describe call
     min_context_words: int = 60
     max_context_words: int = 2500
     thresholds: dict[str, float] = {

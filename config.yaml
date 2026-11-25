@@ -47,6 +47,7 @@ segmenter_settings:
   min_cut_gap: 4             # pass 1: at least 4 sentences between cuts (a short letter or flashback keeps both ends)
   excerpt_tokens: 400        # pass 2 rounds after the first show long drafts as their first and last ~400 tokens
   sentence_end_options: 10   # sentences offered by the sentence-level passage-end question
+  describe_tokens: 4000      # text per Haiku describe call (B2: Haiku writes the words of fixed contexts)
   min_context_words: 60      # smaller contexts merge into a neighbour (embedded passages excepted)
   max_context_words: 2500    # larger contexts get the pass 2 split check; shorter embedded passages become one context
   thresholds:
@@ -60,6 +61,7 @@ segmenter_settings:
     returns: 0.3             # pass 3: ask which earlier context a passage returns to
   prompt_versions:           # used and hashed only with segmenter decision
     decision_contexts: v3
+    describe_segments: v1
 decision:
   model: gemini-decision-1
   usd_per_million_input_tokens: 0.10   # output is free (no generated tokens)

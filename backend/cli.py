@@ -61,6 +61,7 @@ from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
     BookValidationError,
+    contexts_path,
     PipelineError,
     file_sha256,
     name_frames,
@@ -426,10 +427,6 @@ def _label_import(path: Path) -> int:
     print(f"labels:       {out.relative_to(ROOT)}   starts {len(gold['starts'])}, "
           f"embedded begins {len(gold['embed_begin'])}, ends {len(gold['embed_end'])}")
     return 0
-
-
-def contexts_path(sha: str) -> Path:
-    return CACHE_DIR / f"{sha}_{prompts_hash()}_contexts.json"
 
 
 async def _segment(path: Path, force: bool) -> None:

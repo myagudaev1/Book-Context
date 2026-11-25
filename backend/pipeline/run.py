@@ -21,9 +21,11 @@ from pathlib import Path
 from typing import Callable, Iterator, get_args
 
 from backend import llm
-from backend.config import ROOT, active_engine, active_prompt_versions, load_config, prompts_hash
+from backend.config import ROOT, active_engine, active_prompt_versions, active_segmenter, load_config, prompts_hash
 from backend.ingest import ingest_file
+from backend.pipeline import segmenter
 from backend.pipeline.chunk import make_chunks
+from backend.pipeline.describe import describe_and_label, finish_decision
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.merge import apply_merge, describe_characters, merge_characters, normalize
 from backend.pipeline.profile import detect_profile
@@ -92,6 +94,11 @@ def file_sha256(path: Path) -> str:
 
 def book_path(sha: str) -> Path:
     return CACHE_DIR / f"{sha}_{prompts_hash()}.json"
+
+
+def contexts_path(sha: str) -> Path:
+    """Every probability the decision segmenter asked for (segmenter decision only)."""
+    return CACHE_DIR / f"{sha}_{prompts_hash()}_contexts.json"
 
 
 def sentences_path(sha: str) -> Path:
@@ -168,7 +175,9 @@ async def _run_stages(
 ) -> Book:
     cfg = load_config()
     hybrid = active_engine() == "gemini_hybrid"
+    decision = hybrid and active_segmenter() == "decision"  # Phase B: Gemini finds the contexts
     label_stats = LabelStats()
+    warnings: list[str] = []
     seconds: dict[str, float] = {}
     background_seconds: dict[str, float] = {}
 
@@ -206,13 +215,14 @@ async def _run_stages(
                 language=detected.language,
                 chapters=result.detection_method != "none",
             )
-            # The hybrid engine uses smaller chunks: more, shorter extraction calls in parallel.
-            chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens if hybrid else None)
+            if not decision:
+                # The hybrid engine uses smaller chunks: more, shorter extraction calls in parallel.
+                chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens if hybrid else None)
 
-            def progress(done: int, total: int) -> None:
-                report("extracting", done / total, f"extracting {done}/{total}")
+                def progress(done: int, total: int) -> None:
+                    report("extracting", done / total, f"extracting {done}/{total}")
 
-            extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
+                extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
             if not hybrid:
                 extraction = await asyncio.to_thread(
                     validate_and_join, book, chunks, extractions, frames=profile.profile != "expository"
@@ -221,13 +231,31 @@ async def _run_stages(
             # Labels go between the two halves of validation: sibling merging
             # and frame building need the kind and time frame of each segment.
             index = await asyncio.to_thread(Index, book)
-            pieces, failed, dropped = validate_chunks(index, chunks, extractions)
-            with stage("labelling", "Labelling contexts", shown_as="extracting"):
 
-                def labelled(done: int, total: int) -> None:
-                    report("extracting", done / total, f"labelling {done}/{total}")
+            def labelled(done: int, total: int) -> None:
+                report("extracting", done / total, f"labelling {done}/{total}")
 
-                pieces, label_stats = await label_segments(index, pieces, profile.profile, meta_title, labelled)
+            if decision:
+                # Gemini Decision fixes the contexts; Haiku writes their words and
+                # each batch is labelled as soon as its words arrive.
+                with stage("segmenting", "Finding contexts", shown_as="extracting"):
+                    contexts = await segmenter.segment(book, meta_title, profile.profile)
+                    sents = segmenter.Sentences.of(book)
+                    rows = segmenter.segment_rows(contexts, sents)
+                    write_atomic(
+                        contexts_path(sha),
+                        json.dumps({**segmenter.run_json(contexts, sents), "profile": profile.profile}),
+                    )
+                    warnings += [f"segmenter: {w}" for w in contexts.tree.warnings]
+                with stage("labelling", "Describing and labelling contexts", shown_as="extracting"):
+                    pieces, label_stats, undescribed = await describe_and_label(
+                        book, index, rows, meta_title, profile.profile, labelled
+                    )
+                    warnings += [f"{sid}: no words written (describe call failed)" for sid in undescribed]
+            else:
+                pieces, failed, dropped = validate_chunks(index, chunks, extractions)
+                with stage("labelling", "Labelling contexts", shown_as="extracting"):
+                    pieces, label_stats = await label_segments(index, pieces, profile.profile, meta_title, labelled)
             # The "why" sentences need only the labelled segments. They are
             # written in the background while merge, storylines and trailer run.
 
@@ -240,7 +268,12 @@ async def _run_stages(
 
             why_task = asyncio.create_task(timed_whys())
             background.append(why_task)
-            extraction = finish_extraction(index, pieces, failed, dropped, frames=profile.profile != "expository")
+            frames = profile.profile != "expository"
+            extraction = (
+                finish_decision(pieces, contexts.tree, rows, frames)
+                if decision
+                else finish_extraction(index, pieces, failed, dropped, frames=frames)
+            )
         if not extraction.segments:
             raise PipelineError("No contexts could be extracted from this book.")
 
@@ -346,15 +379,9 @@ async def _run_stages(
             engine=active_engine(),
         ),
     )
-    if too_deep:
-        output = output.model_copy(
-            update={
-                "warnings": [
-                    f"{sid}: removed, nested deeper than {MAX_SEGMENT_DEPTH} levels inside story frames"
-                    for sid in too_deep
-                ]
-            }
-        )
+    warnings += [f"{sid}: removed, nested deeper than {MAX_SEGMENT_DEPTH} levels inside story frames" for sid in too_deep]
+    if warnings:
+        output = output.model_copy(update={"warnings": warnings})
     output, _ = validate_book(output, list(book.lookup()))
     write_atomic(book_path(sha), output.model_dump_json(indent=1))
     write_atomic(
