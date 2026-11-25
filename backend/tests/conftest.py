@@ -13,7 +13,11 @@ def no_real_llm(monkeypatch):
     async def forbidden(*args, **kwargs):
         raise AssertionError("test tried to make a real LLM call")
 
+    def forbidden_client():
+        raise AssertionError("test tried to reach the Decisions API")
+
     monkeypatch.setattr(llm, "call", forbidden)
+    monkeypatch.setattr(llm, "_decision_client", forbidden_client)
     return monkeypatch
 
 

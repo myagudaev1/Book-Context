@@ -16,3 +16,23 @@ prompt_versions:
   merge: v1
   storylines: v1
   trailer: v2
+
+# ---- Engine switch ----
+# claude:        every stage uses the Claude models above (the demo-v1 behaviour).
+# gemini_hybrid: closed-set classification goes to the Gemini Decisions API;
+#                Claude writes only the words (titles, summaries, names, trailer).
+engine: claude
+decision:
+  model: gemini-decision-1
+  usd_per_million_input_tokens: 0.10   # output is free (no generated tokens)
+  concurrency: 16
+  rpm: 1000
+  max_tokens_per_call: 240000          # API limit is 262,144 including all questions
+  thresholds:
+    front_matter: 0.5
+    secondary: 0.25
+    same_character: 0.5
+    spoiler: 0.5
+# Used only with engine gemini_hybrid: extra prompts and overrides of prompt_versions.
+# They are part of prompts_hash only for that engine.
+hybrid_prompt_versions: {}

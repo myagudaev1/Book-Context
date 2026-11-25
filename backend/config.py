@@ -4,6 +4,7 @@ import hashlib
 import re
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel
@@ -19,12 +20,30 @@ class Models(BaseModel):
     strong: str
 
 
+Engine = Literal["claude", "gemini_hybrid"]
+
+
+class DecisionConfig(BaseModel):
+    """Settings of the Gemini Decisions API (used only with engine gemini_hybrid)."""
+
+    model: str = "gemini-decision-1"
+    usd_per_million_input_tokens: float = 0.10  # output is free: the model generates no tokens
+    concurrency: int = 16
+    rpm: int = 1000
+    max_tokens_per_call: int = 240_000  # the API limit is 262,144; leave margin
+    thresholds: dict[str, float] = {}
+
+
 class Config(BaseModel):
     models: Models
     temperature: dict[str, float]
     concurrency: int = 6
     chunk_tokens: int = 8000
     prompt_versions: dict[str, str]  # prompt name -> version, e.g. {"extract": "v1"}
+    engine: Engine = "claude"
+    decision: DecisionConfig = DecisionConfig()
+    # Extra or overriding prompt versions that apply only with engine gemini_hybrid.
+    hybrid_prompt_versions: dict[str, str] = {}
 
 
 @lru_cache
@@ -33,10 +52,32 @@ def load_config() -> Config:
         return Config.model_validate(yaml.safe_load(f))
 
 
-def prompts_hash(versions: dict[str, str] | None = None) -> str:
-    """Short stable hash of all prompt versions, for cache keys."""
-    versions = load_config().prompt_versions if versions is None else versions
+def active_engine() -> Engine:
+    return load_config().engine
+
+
+def active_prompt_versions(engine: Engine | None = None) -> dict[str, str]:
+    """Prompt versions in force for the engine. `claude` uses `prompt_versions` unchanged."""
+    cfg = load_config()
+    engine = cfg.engine if engine is None else engine
+    if engine == "claude":
+        return dict(cfg.prompt_versions)
+    return {**cfg.prompt_versions, **cfg.hybrid_prompt_versions}
+
+
+def prompts_hash(versions: dict[str, str] | None = None, engine: Engine | None = None) -> str:
+    """Short stable hash of all prompt versions, for cache keys.
+
+    With engine `claude` the value is the same as before the engine switch
+    existed, so older cache files still load. With `gemini_hybrid` the engine
+    name and the hybrid prompt versions are part of the hash.
+    """
+    if versions is None:
+        engine = active_engine() if engine is None else engine
+        versions = active_prompt_versions(engine)
     joined = ";".join(f"{name}={version}" for name, version in sorted(versions.items()))
+    if engine == "gemini_hybrid":
+        joined = "engine=gemini_hybrid;" + joined
     return hashlib.sha256(joined.encode()).hexdigest()[:8]
 
 
@@ -63,8 +104,19 @@ def prompt_blocks(name: str) -> dict[str, str]:
     return _load_prompt(name)[1]
 
 
+def decision_templates(name: str) -> dict[str, dict[str, Any]]:
+    """Question templates of a Decision prompt file, keyed by block name.
+
+    Each `---BLOCK key---` body is YAML: `kind` (yes_no | choice | score),
+    `text` (may hold {{placeholders}}), then `options` (id -> description) for
+    a choice or `levels` (lowest to highest) for a score, and optionally
+    `catch_all` (the option that means "none of these") or `exhaustive: true`.
+    """
+    return {key: yaml.safe_load(body) for key, body in prompt_blocks(name).items()}
+
+
 def _load_prompt(name: str) -> tuple[str, dict[str, str], str]:
-    path = PROMPTS_DIR / f"{name}_{load_config().prompt_versions[name]}.md"
+    path = PROMPTS_DIR / f"{name}_{active_prompt_versions()[name]}.md"
     head, _, user = path.read_text(encoding="utf-8").partition(USER_MARKER)
     parts = BLOCK_RE.split(head)
     blocks = {parts[i]: parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}

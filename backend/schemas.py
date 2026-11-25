@@ -6,7 +6,7 @@ extraction, character merge, storylines, trailer and the final book.json.
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ---------- ingest ----------
 
@@ -432,3 +432,79 @@ class Book(BaseModel):
     # Every repair validate_book made and every quality check that still fails
     # (trailer, storyline count). The book is usable; the UI shows these.
     warnings: list[str] = []
+
+
+# ---------- Gemini Decisions API (engine gemini_hybrid) ----------
+
+DecisionKind = Literal["yes_no", "choice", "score"]
+MAX_DECISION_QUESTIONS = 1000  # per API request
+MIN_DECISION_OPTIONS, MAX_DECISION_OPTIONS = 2, 255
+
+
+class DecisionQuestion(BaseModel):
+    """One closed question about the shared input.
+
+    The model sees neither the key nor the other questions, so `text` must be
+    self-contained. A choice always spreads probability over its options, so it
+    must either name a `catch_all` option or be declared `exhaustive`.
+    """
+
+    key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    kind: DecisionKind
+    text: str = Field(min_length=1)
+    options: dict[str, str] = {}  # choice: option id -> description ("" if self-explanatory)
+    levels: list[str] = []  # score: descriptions, lowest to highest
+    catch_all: str | None = None  # choice: the option meaning "none of these"
+    exhaustive: bool = False  # choice: the options cover every case, no catch-all needed
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> "DecisionQuestion":
+        if self.kind == "choice":
+            if not MIN_DECISION_OPTIONS <= len(self.options) <= MAX_DECISION_OPTIONS:
+                raise ValueError(f"{self.key}: a choice needs 2 to 255 options, got {len(self.options)}")
+            for option in self.options:
+                if not option or option != option.strip() or len(option) > 128:
+                    raise ValueError(f"{self.key}: bad option id {option!r}")
+            if self.catch_all is None and not self.exhaustive:
+                raise ValueError(f"{self.key}: a choice needs a catch_all option or exhaustive=True")
+            if self.catch_all is not None and self.catch_all not in self.options:
+                raise ValueError(f"{self.key}: catch_all {self.catch_all!r} is not one of the options")
+        elif self.kind == "score":
+            if not MIN_DECISION_OPTIONS <= len(self.levels) <= MAX_DECISION_OPTIONS:
+                raise ValueError(f"{self.key}: a score needs 2 to 255 levels, got {len(self.levels)}")
+            if any(not level.strip() for level in self.levels):
+                raise ValueError(f"{self.key}: score levels must be non-empty")
+        if self.kind != "choice" and self.options:
+            raise ValueError(f"{self.key}: only a choice has options")
+        if self.kind != "score" and self.levels:
+            raise ValueError(f"{self.key}: only a score has levels")
+        return self
+
+
+class DecisionAnswer(BaseModel):
+    """Answer to one question.
+
+    `probabilities`: yes_no -> {"yes", "no"}; choice -> per option id;
+    score -> per level index ("0" is the lowest level).
+    """
+
+    kind: DecisionKind
+    probabilities: dict[str, float]
+    top: str
+    top_probability: float
+    score: float | None = None  # score only: probability-weighted level index, from 0
+
+    @property
+    def p_yes(self) -> float:
+        return self.probabilities["yes"]
+
+    def ranked(self) -> list[tuple[str, float]]:
+        """Options by descending probability (ties: alphabetical, like the API)."""
+        return sorted(self.probabilities.items(), key=lambda item: (-item[1], item[0]))
+
+
+class DecisionResult(BaseModel):
+    answers: dict[str, DecisionAnswer]
+    input_tokens: int = 0
+    cost_usd: float = 0.0
+    calls: int = 0  # API requests made (more than 1 if the questions were split)
