@@ -219,3 +219,25 @@ def test_canonical_name_is_the_one_used_in_the_most_segments(monkeypatch):
     tie = book([local("Mister Fogg")], [local("Fogg")])
     characters, _, _ = asyncio.run(merge_characters(tie, "Test", "narrative_fiction"))
     assert [c.name for c in characters] == ["Fogg"]
+
+
+def test_descriptions_use_only_summaries_of_segments_where_the_character_is_on_scene(monkeypatch):
+    segments = book(
+        ["Victor", local("William", presence="mentioned")],  # Summary 1: William is only talked about
+        ["William", "Victor"],  # Summary 2
+        [local("Elizabeth", presence="mentioned"), "Victor"],  # Summary 3: Elizabeth never on scene
+    )
+    fakes.install(monkeypatch, lambda q, shared: 0.01)
+    seen = {}
+
+    async def fake_call(stage, role, messages, schema):
+        assert "outside knowledge" in messages[0]["content"]
+        rows = [json.loads(line) for line in messages[-1]["content"].splitlines() if line.startswith('{"id"')]
+        seen.update({r["name"]: r["summaries"] for r in rows})
+        return DescriptionReply(items=[{"id": r["id"], "description": "Someone."} for r in rows])
+
+    monkeypatch.setattr(llm, "call", fake_call)
+    merged, resolved, local_map = asyncio.run(merge_characters(segments, "Test", "narrative_fiction"))
+    characters = asyncio.run(describe_characters(merged, local_map, resolved, "Test", "narrative_fiction"))
+    assert seen == {"Victor": ["Summary 1.", "Summary 2.", "Summary 3."], "William": ["Summary 2."]}
+    assert {c.name: c.description for c in characters} == {"Victor": "Someone.", "William": "Someone.", "Elizabeth": ""}

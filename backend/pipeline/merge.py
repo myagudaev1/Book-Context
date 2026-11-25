@@ -511,20 +511,28 @@ async def describe_characters(
 ) -> list[Character]:
     """One Haiku call describes the 8 characters with the most segments; the
     others keep their (empty) description. A failed call changes nothing.
-    `segments` are the narrator-resolved segments `merge_characters` returned."""
+    `segments` are the narrator-resolved segments `merge_characters` returned.
+
+    The evidence for a character is the summaries of segments where they are
+    on scene, never of segments that only mention them: a summary of a scene
+    someone is merely talked about in describes other people's actions. A
+    character who is never on scene gets no description."""
     top = [c for c in characters[:DESCRIBED] if not c.description]  # ordered by segment count
     if not top:
         return characters
     entries = local_entries(segments)
     summary = {s.id: s.summary for s in segments}
+    on_scene = _on_scene_segments(segments)
     appears: dict[str, list[str]] = {}
     for norm, cid in local_to_global.items():
         if norm in entries:
-            appears.setdefault(cid, []).extend(entries[norm]["segments"])
+            appears.setdefault(cid, []).extend(on_scene.get(norm, ()))
     order = {s.id: n for n, s in enumerate(segments)}
     people = []
     for c in top:
         ids = sorted(set(appears.get(c.id, [])), key=lambda sid: order.get(sid, 0))
+        if not ids:
+            continue  # only ever mentioned: nothing reliable to describe them by
         step = max(1, len(ids) // 4)
         shown = [summary[sid] for sid in ids[::step][:4] if sid in summary]
         people.append(
@@ -534,6 +542,8 @@ async def describe_characters(
                 ensure_ascii=False,
             )
         )
+    if not people:
+        return characters
     messages = render_prompt("describe_characters", title=title, profile=profile, people="\n".join(people))
     try:
         reply = await llm.call("describe", "cheap", messages, DescriptionReply)

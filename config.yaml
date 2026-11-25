@@ -54,7 +54,7 @@ hybrid_prompt_versions:
   label_segment: v1
   reader_why: v1
   decision_merge: v2
-  describe_characters: v1
+  describe_characters: v2
   storylines_names: v1
   decision_storyline: v2
   decision_trailer: v2
