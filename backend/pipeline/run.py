@@ -39,6 +39,7 @@ from backend.pipeline.trailer import FICTION_PROFILES, SPOILER_CUTOFF, make_trai
 from backend.pipeline.label import LabelStats, apply_whys, label_segments, write_whys
 from backend.pipeline.validate import (
     Index,
+    drop_too_deep,
     finish_extraction,
     fold_frames,
     recompute_frame_bounds,
@@ -267,6 +268,12 @@ async def _run_stages(
                 ],
                 characters,
             )
+            too_deep: list[str] = []
+            if hybrid:
+                # Frames can push a nested segment past the depth limit, which the
+                # final gate treats as fatal. Engine claude is left as it was at
+                # demo-v1 (it has the same rare failure).
+                segments, too_deep = drop_too_deep(segments)
         with stage("storylines", "Finding storylines"):
             storylines, assigned = await assign_storylines(
                 segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
@@ -339,6 +346,15 @@ async def _run_stages(
             engine=active_engine(),
         ),
     )
+    if too_deep:
+        output = output.model_copy(
+            update={
+                "warnings": [
+                    f"{sid}: removed, nested deeper than {MAX_SEGMENT_DEPTH} levels inside story frames"
+                    for sid in too_deep
+                ]
+            }
+        )
     output, _ = validate_book(output, list(book.lookup()))
     write_atomic(book_path(sha), output.model_dump_json(indent=1))
     write_atomic(

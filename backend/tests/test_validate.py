@@ -540,3 +540,22 @@ def test_expository_books_get_no_frames():
     assert any(s.synthetic for s in with_frames.segments)
     assert not any(s.synthetic for s in without.segments)
     assert all(s.parent_id is None and s.narrative_level == 1 for s in without.segments)
+
+
+def test_segments_nested_too_deep_once_frames_count_are_dropped():
+    from backend.pipeline.validate import drop_too_deep
+    from backend.tests.factories import plain
+
+    segments = [
+        plain("f01", 0.1, 0.9, synthetic=True),  # Victor's tale
+        plain("f02", 0.3, 0.6, synthetic=True, parent_id="f01"),  # the creature's tale inside it
+        plain("c08-04", 0.3, 0.5, parent_id="f02"),  # a scene of that tale: depth 3
+        plain("c08-05", 0.35, 0.4, parent_id="c08-04"),  # a flashback inside the scene: depth 4
+        plain("c08-06", 0.36, 0.38, parent_id="c08-05"),  # and something inside the flashback
+        plain("c02-01", 0.1, 0.2, parent_id="f01"),
+        plain("c02-02", 0.12, 0.15, parent_id="c02-01"),  # depth 3: fine
+    ]
+    kept, dropped = drop_too_deep(segments)
+    assert dropped == ["c08-05", "c08-06"]
+    assert [s.id for s in kept] == ["f01", "f02", "c08-04", "c02-01", "c02-02"]
+    assert drop_too_deep(kept) == (kept, [])

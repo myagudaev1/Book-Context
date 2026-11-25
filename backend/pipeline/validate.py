@@ -534,6 +534,37 @@ def _collapse_single_child_frames(segments: list[S]) -> list[S]:
     ])
 
 
+def drop_too_deep(segments: list[S]) -> tuple[list[S], list[str]]:
+    """Remove real segments nested deeper than MAX_SEGMENT_DEPTH once frames
+    are counted, with everything inside them. Returns the kept segments and
+    the ids removed.
+
+    The per-chunk check caps nesting at 3 before frames exist. Frames then add
+    up to two levels on top (a tale inside a tale), so a flashback inside a
+    scene inside the creature's tale inside Victor's tale is 4 deep. Its text
+    stays covered by its parent, so dropping it loses detail, not coverage;
+    moving it up instead would make it overlap the parent it came from."""
+    by_id = {s.id: s for s in segments}
+
+    def depth(s: S) -> int:
+        level, walker, seen = 1, s, {s.id}
+        while walker.parent_id in by_id and walker.parent_id not in seen:
+            walker = by_id[walker.parent_id]
+            seen.add(walker.id)
+            level += 1
+        return level
+
+    dropped = {s.id for s in segments if not s.synthetic and depth(s) > MAX_SEGMENT_DEPTH}
+    while True:  # whatever sits inside a dropped segment goes with it
+        inside = {s.id for s in segments if s.parent_id in dropped and s.id not in dropped}
+        if not inside:
+            break
+        dropped |= inside
+    if not dropped:
+        return segments, []
+    return [s for s in segments if s.id not in dropped], sorted(dropped)
+
+
 def recompute_frame_bounds(segments: list[S]) -> list[S]:
     """Set every synthetic frame's start, end, position_start and
     position_end to the span of its children, innermost frames first. A frame
