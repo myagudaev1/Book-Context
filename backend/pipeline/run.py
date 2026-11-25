@@ -169,6 +169,7 @@ async def _run_stages(
     hybrid = active_engine() == "gemini_hybrid"
     label_stats = LabelStats()
     seconds: dict[str, float] = {}
+    background_seconds: dict[str, float] = {}
 
     @contextmanager
     def stage(name: str, message: str, shown_as: str | None = None) -> Iterator[None]:
@@ -234,7 +235,7 @@ async def _run_stages(
                 try:
                     return await write_whys(pieces, meta_title, profile.profile, label_stats)
                 finally:
-                    seconds["why"] = round(time.perf_counter() - started, 2)
+                    background_seconds["why"] = round(time.perf_counter() - started, 2)
 
             why_task = asyncio.create_task(timed_whys())
             background.append(why_task)
@@ -319,6 +320,7 @@ async def _run_stages(
             tokens_out=usage.tokens_out,
             cost_usd=round(usage.cost_usd, 4),
             seconds_by_stage=seconds,
+            background_seconds=background_seconds,
             calls=usage.calls,
             cost_by_stage={k: round(v, 5) for k, v in usage.cost_by_stage.items()},
             calls_by_stage=dict(usage.calls_by_stage),

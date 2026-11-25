@@ -482,6 +482,9 @@ class BookStats(BaseModel):
     tokens_out: int = 0
     cost_usd: float = 0.0
     seconds_by_stage: dict[str, float] = {}
+    # Work that ran next to the stages above (hybrid engine: the "why" sentences).
+    # Not part of the total: its time overlaps merging, storylines and trailer.
+    background_seconds: dict[str, float] = {}
     calls: int = 0  # provider calls of the run (0 in results saved before this field existed)
     cost_by_stage: dict[str, float] = {}  # call-log stage -> USD (empty in older results)
     calls_by_stage: dict[str, int] = {}

@@ -16,7 +16,7 @@ from backend.pipeline.storylines import storyline_stretches
 from backend.schemas import Book, BookSegment
 
 MATCH_IOU = 0.5
-TIME_STAGES = ("ingesting", "profiling", "extracting", "labelling", "why", "merging", "storylines", "trailer")
+TIME_STAGES = ("ingesting", "profiling", "extracting", "labelling", "merging", "storylines", "trailer")
 DECISION_STAGES_NOTE = "Decision calls are the `label`, `merge`, `storylines`, `profile`, `front_matter` and `trailer_*` stages of the hybrid engine."
 Span = tuple[float, float]
 
@@ -206,6 +206,8 @@ def book_section(claude: Book, hybrid: Book, order: dict[str, int] | None, log_p
     for name in TIME_STAGES:
         if name in seconds_c or name in seconds_h:
             lines.append(f"| {name} | {_fmt(seconds_c.get(name))} | {_fmt(seconds_h.get(name))} |")
+    for name, value in hybrid.stats.background_seconds.items():
+        lines.append(f"| {name} (in the background, not in the total) | n/a | {_fmt(value)} |")
     lines += [
         "",
         f"Cost and calls per call-log stage (claude from: {source_c}; hybrid from: {source_h}):",

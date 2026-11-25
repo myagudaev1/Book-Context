@@ -428,6 +428,7 @@ def print_book(book: Book, wall_seconds: float) -> None:
     print(f"usage:        {stats.tokens_in:,} tokens in, {stats.tokens_out:,} out, "
           f"${stats.cost_usd:.4f}")
     stages = ", ".join(f"{name} {secs:.0f}s" for name, secs in stats.seconds_by_stage.items())
+    stages += "".join(f"; {name} {secs:.0f}s in the background" for name, secs in stats.background_seconds.items())
     print(f"time:         {sum(stats.seconds_by_stage.values()):.0f}s pipeline ({stages}); "
           f"this command {wall_seconds:.0f}s")
 

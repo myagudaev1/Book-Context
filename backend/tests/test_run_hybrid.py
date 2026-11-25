@@ -101,8 +101,9 @@ def test_hybrid_run_end_to_end(pipeline, monkeypatch):
     assert book.versions.prompt_versions["extract"] == "v4"
     assert "decision_segment" in book.versions.prompt_versions
     assert set(book.stats.seconds_by_stage) == {
-        "ingesting", "profiling", "extracting", "labelling", "why", "merging", "storylines", "trailer"
+        "ingesting", "profiling", "extracting", "labelling", "merging", "storylines", "trailer"
     }
+    assert set(book.stats.background_seconds) == {"why"}  # overlaps the later stages: not in the total
     assert book.stats.quote_match_rate == 1.0 and book.stats.fallbacks == {} and book.stats.unlabelled_segments == 0
     assert book.stats.storyline_stretches and set(book.stats.storyline_stretches) == {st.id for st in book.storylines}
     for s in real:
