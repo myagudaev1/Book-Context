@@ -10,6 +10,7 @@ from backend.config import use_engine
 from backend.pipeline.merge import (
     DescriptionReply,
     apply_merge,
+    _on_scene_segments,
     candidate_pairs,
     describe_characters,
     join_pairs,
@@ -30,7 +31,7 @@ def hybrid():
 def book(*casts):
     """One segment per cast; a cast is a list of names or SegmentCharacter objects."""
     return [
-        plain(f"c01-{n:02d}", n / 20, (n + 1) / 20, summary=f"Summary {n}.",
+        plain(f"c01-{n:02d}", n / 100, (n + 1) / 100, summary=f"Summary {n}.",
               characters=[c if not isinstance(c, str) else local(c) for c in cast])
         for n, cast in enumerate(casts, start=1)
     ]
@@ -38,7 +39,8 @@ def book(*casts):
 
 def pair_names(segments):
     entries = local_entries(segments)
-    return {tuple(sorted((entries[a]["name"], entries[b]["name"]))) for a, b in candidate_pairs(entries)}
+    pairs = candidate_pairs(entries, _on_scene_segments(segments))
+    return {tuple(sorted((entries[a]["name"], entries[b]["name"]))) for a, b in pairs}
 
 
 def test_candidate_pairs_rules():
@@ -118,11 +120,11 @@ def test_hybrid_merge_end_to_end(monkeypatch):
     assert "name 'Holmes'" in calls[0]["input"] and "first appearances: Summary 1. / Summary 3." in calls[0]["input"]
     assert all(q.kind == "yes_no" and "same person or entity" in q.text for q in calls[0]["questions"])
     names = {c.name: c for c in characters}
-    assert set(names) == {"Sherlock Holmes", "Watson", "Mycroft Holmes"}
-    assert names["Sherlock Holmes"].segment_count == 3 and "Holmes" in names["Sherlock Holmes"].aliases
-    assert names["Sherlock Holmes"].type == "character"
+    assert set(names) == {"Holmes", "Watson", "Mycroft Holmes"}  # the name used in the most segments
+    assert names["Holmes"].segment_count == 3 and "Sherlock Holmes" in names["Holmes"].aliases
+    assert names["Holmes"].type == "character"
     assert names["Watson"].type == "narrator" and names["Watson"].segment_count == 3  # Narrator resolved to Watson
-    assert names["Sherlock Holmes"].description == "About Sherlock Holmes."
+    assert names["Holmes"].description == "About Holmes."
     assert local_map["holmes"] == local_map["sherlock holmes"] != local_map["mycroft holmes"]
     refs = apply_merge(resolved, local_map)
     assert [r.id for r in refs[2]] == [local_map["holmes"], local_map["mycroft holmes"]]
@@ -152,7 +154,8 @@ def test_only_the_top_8_get_a_description_and_a_failed_call_leaves_them_empty(mo
 
 def test_no_candidate_pairs_means_no_decision_call(monkeypatch):
     # Neither llm.decide nor llm.call is mocked: any model call would fail.
-    characters, _, _ = asyncio.run(merge_characters(book(["Anna"], ["Boris"]), "Test", "narrative_fiction"))
+    # Two unrelated names that share a scene are two people: nothing to ask.
+    characters, _, _ = asyncio.run(merge_characters(book(["Anna", "Boris"]), "Test", "narrative_fiction"))
     assert {c.name for c in characters} == {"Anna", "Boris"}
 
 
@@ -172,3 +175,47 @@ def test_failed_decision_call_falls_back_to_the_sonnet_merge(monkeypatch):
     with llm.track_usage() as usage:
         characters, _, _ = asyncio.run(merge_characters(book(["Holmes"], ["Sherlock Holmes"]), "T", "narrative_fiction"))
     assert [c.name for c in characters] == ["Sherlock Holmes"] and usage.fallbacks == {"merge": 1}
+
+
+def test_frequent_names_never_on_scene_together_are_paired_even_without_a_shared_word():
+    segments = book(
+        ["Holmes", "Watson", "Count von Kramm"],
+        ["Holmes", "the King of Bohemia", local("Irene Adler", presence="mentioned")],
+        ["Irene Adler", local("the King of Bohemia", presence="mentioned")],
+        [local("the mob", type="group")],
+    )
+    pairs = pair_names(segments)
+    assert ("Count von Kramm", "the King of Bohemia") in pairs  # never in one scene: may be one person
+    assert ("Count von Kramm", "Irene Adler") in pairs
+    assert ("Holmes", "Watson") not in pairs and ("Count von Kramm", "Holmes") not in pairs  # share a scene
+    assert ("Irene Adler", "the King of Bohemia") in pairs  # he is only mentioned in her scene
+    assert not any("the mob" in pair for pair in pairs)  # another type group
+
+
+def test_only_the_30_most_frequent_names_are_paired_by_frequency():
+    from backend.pipeline.merge import TOP_PAIRED
+
+    # 40 unrelated names, one segment each: 30 * 29 / 2 pairs, the rest are left alone.
+    names = [f"{chr(65 + n // 26)}{chr(97 + n % 26)}zq{n}" for n in range(40)]
+    entries = local_entries(book(*[[name] for name in names]))
+    pairs = candidate_pairs(entries, {})
+    assert TOP_PAIRED == 30 and len(pairs) == 435
+    assert {name for pair in pairs for name in pair} == set(list(entries)[:30])
+
+
+def test_canonical_name_is_the_one_used_in_the_most_segments(monkeypatch):
+    segments = book(
+        [local("Poor Dad", type="persona")],
+        [local("Poor Dad", type="persona")],
+        [local("Educated Dad", type="persona")],
+        [local("Dad", type="persona")],
+        [local("Pa", type="persona")],
+    )
+    fakes.install(monkeypatch, lambda q, shared: 0.9)
+    characters, _, _ = asyncio.run(merge_characters(segments, "Test", "expository"))
+    assert [c.name for c in characters] == ["Poor Dad"]
+    assert set(characters[0].aliases) == {"Educated Dad", "Dad", "Pa"}
+    # A tie goes to the shorter name.
+    tie = book([local("Mister Fogg")], [local("Fogg")])
+    characters, _, _ = asyncio.run(merge_characters(tie, "Test", "narrative_fiction"))
+    assert [c.name for c in characters] == ["Fogg"]

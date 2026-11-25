@@ -337,6 +337,7 @@ TITLE_WORDS = {
 FUZZY_SAME = 85  # rapidfuzz ratio on normalized names
 TYPE_GROUP = {"group": "group", "animal": "animal"}  # every other type is a person
 DESCRIBED = 8  # characters that get a generated description
+TOP_PAIRED = 30  # the most frequent names are all compared with each other: 30 * 29 / 2 = 435 pairs
 SUMMARIES_PER_ENTRY = 2
 
 
@@ -349,10 +350,21 @@ def _never_merge(names: list[str]) -> bool:
     return any(any(a in n for n in names) and any(b in n for n in names) for a, b in NEVER_MERGE)
 
 
-def candidate_pairs(entries: dict[str, dict]) -> list[tuple[str, str]]:
-    """Pairs of local names (normalized) worth asking about: same type group
-    and a shared name word, one name inside the other name or its aliases, or
-    a fuzzy name similarity of at least 85."""
+def candidate_pairs(
+    entries: dict[str, dict], on_scene: dict[str, set[str]] | None = None
+) -> list[tuple[str, str]]:
+    """Pairs of local names (normalized) worth asking about, same type group only:
+
+    - by name: a shared name word, one name inside the other name or its
+      aliases, or a fuzzy name similarity of at least 85;
+    - by frequency: every pair among the TOP_PAIRED names with the most
+      segments that are never on scene together (at most 435 pairs). Names
+      with nothing in common can still be one person ("the creature" and "the
+      dæmon", "Count von Kramm" and "the King"), and two names that share a
+      scene cannot be.
+    """
+    on_scene = on_scene or {}
+    top = set(sorted(entries, key=lambda n: -len(entries[n]["segments"]))[:TOP_PAIRED])
     norms = list(entries)
     words = {n: name_words(entries[n]["name"]) for n in norms}
     aliases = {n: set(entries[n]["aliases"]) for n in norms}
@@ -367,7 +379,8 @@ def candidate_pairs(entries: dict[str, dict]) -> list[tuple[str, str]]:
                 f" {a} " in f" {b} " or f" {b} " in f" {a} " or a in aliases[b] or b in aliases[a]
                 or any(f" {a} " in f" {x} " for x in aliases[b]) or any(f" {b} " in f" {x} " for x in aliases[a])
             )
-            if words[a] & words[b] or contained or fuzz.ratio(a, b) >= FUZZY_SAME:
+            frequent = a in top and b in top and not (on_scene.get(a, set()) & on_scene.get(b, set()))
+            if words[a] & words[b] or contained or fuzz.ratio(a, b) >= FUZZY_SAME or frequent:
                 pairs.append((a, b))
     return pairs
 
@@ -432,20 +445,19 @@ def join_pairs(
 
 
 def _cluster_name(cluster: list[str], entries: dict[str, dict]) -> str:
-    """The fullest normal name: a proper name with the most name words (up to
-    3), then the most segments; a cluster of descriptions takes the most used."""
-
-    def rank(norm: str) -> tuple[int, int, int]:
-        name = entries[norm]["name"]
-        proper = name[:1].isupper() and "'s" not in name.replace("’", "'") and normalize(name) not in GENERIC_NAMES
-        return (int(proper), min(len(name_words(name)), 3) if proper else 0, len(entries[norm]["segments"]))
-
-    return entries[max(cluster, key=rank)]["name"]
+    """The canonical name of a cluster is the name used in the most segments
+    (ties: the shorter name), so "Poor Dad" stays "Poor Dad" and is not renamed
+    after a rarer description of the same person. A generic "Narrator" only
+    wins when the cluster has no other name."""
+    named = [norm for norm in cluster if norm not in GENERIC_NAMES] or cluster
+    best = min(named, key=lambda norm: (-len(entries[norm]["segments"]), len(entries[norm]["name"]), norm))
+    return entries[best]["name"]
 
 
 async def decide_groups(entries: dict[str, dict], segments: list[Segment]) -> list[MergedCharacter]:
     """One Decision call (split automatically above 1,000 pairs), then union-find."""
-    pairs = candidate_pairs(entries)
+    on_scene = _on_scene_segments(segments)
+    pairs = candidate_pairs(entries, on_scene)
     scored: list[tuple[str, str, float]] = []
     if pairs:
         questions = [
@@ -457,7 +469,7 @@ async def decide_groups(entries: dict[str, dict], segments: list[Segment]) -> li
         ]
         answers = (await llm.decide("merge", _merge_input(entries, segments), questions)).answers
         scored = [(a, b, answers[f"p{n}"].p_yes) for n, (a, b) in enumerate(pairs)]
-    clusters = join_pairs(scored, entries, _on_scene_segments(segments), threshold("same_character"))
+    clusters = join_pairs(scored, entries, on_scene, threshold("same_character"))
     groups = []
     for cluster in clusters:
         types = Counter()

@@ -65,6 +65,8 @@ def decision_answer(q, shared):
     if q.options and "T1" in q.options:  # storyline assignment: by segment number
         number = int(q.text.split("titled \"Part ")[1][0])
         return f"T{(number + 1) // 2}"
+    if q.key[0] == "p" and q.key[1:].isdigit():
+        return 0.05  # character merge: Anna and Boris are two people
     if q.key == "ending" or q.key.startswith("c"):
         return 0.05  # no spoilers
     if q.key.startswith("shot"):
