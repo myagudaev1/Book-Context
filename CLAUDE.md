@@ -101,6 +101,32 @@ upload -> ingest -> profile -> number sentences -> chunk -> extract (parallel)
 9. **Trailer**: segment selection in code, then one strong-model call (section 6).
 10. **Save** `book.json` to `backend/cache/{sha256_of_file}_{prompts_hash}.json`, where `prompts_hash` is a short hash of all prompt versions (`backend.config.prompts_hash`), so changing any prompt version invalidates the cache.
 
+### 3.1 Engine `gemini_hybrid` (branch `gemini-decision`)
+
+`config.yaml` has a switch `engine: claude | gemini_hybrid`. With `claude` the pipeline above runs unchanged and `prompts_hash` has the same value as at tag `demo-v1`, so older cache files still load. With `gemini_hybrid` the closed-set classification work moves to **Gemini Decision 1** (a decision model: one shared input, many yes/no, choice and score questions per call, calibrated probabilities, no generated tokens). Generative models stay only where words are needed. Scene boundary detection is the same in both engines.
+
+```
+upload -> ingest (Decision: front matter) -> profile (Decision) -> number sentences -> chunk
+       -> extract (Haiku, slim output) -> validate and join -> label segments (Decision, one call per segment)
+       -> reader "why" (Haiku, 25 segments per call) -> merge characters (code pairs + Decision + union-find)
+       -> storylines (Haiku names, Decision assigns) -> trailer (Decision spoiler guard, Sonnet writes, Decision checks)
+```
+
+| Stage | `claude` | `gemini_hybrid` |
+| --- | --- | --- |
+| Front matter | up to 6 Haiku calls | 1 Decision call, one yes/no per section, threshold from config |
+| Profile | 1 Haiku call | 1 Decision call: choice for `profile`, `pov`, `genre` (fixed list plus "other"); language detected in code; `confidence` = top probability |
+| Extract | Haiku, `extract_v3`, all fields | Haiku, `extract_v4`: boundaries, nesting, `continues_previous`, title, summary, location, character names with aliases and type, narrator, narrative level, `storyline_hint` |
+| Segment labels | part of extract | 1 Decision call per segment: intensity and valence (score), dominant emotion, reader feeling (second option above 0.25 becomes `secondary`), narrative mode, kind, time frame, per character presence / role / emotion, evidence sentence (a real sentence of the segment, so the quote is always found). Top probabilities are kept in `segment.decision` |
+| Reader "why" | part of extract | Haiku, `reader_why_v1`, 25 segments per call |
+| Character merge | 1 Sonnet call | code proposes pairs, 1 Decision call (yes/no per pair), union-find in code; never joins two characters who are `on_scene` in the same segment; Haiku describes the top 8 characters |
+| Storylines | 1 Sonnet call | Haiku names 3 to 12 threads, 1 Decision call assigns each segment (choice plus "other"), code enforces the rules |
+| Trailer | code selection, Sonnet | same, plus a Decision spoiler check on candidates (fiction) and a Decision check of the script |
+
+Fallbacks: a Decision safety block (HTTP 400 with a safety code, raised as `DecisionBlocked`) or a failed Decision stage falls back to the Claude path of that stage (per segment: Haiku with `label_segment_v1`). Fallbacks are counted in `stats`.
+
+Rules for Decision questions: questions cannot see each other and the model never sees the question keys, so every question text is self-contained (it names the segment or character). A choice always spreads probability over its options, so every choice either has a catch-all option (`other`) or is marked exhaustive in the prompt file.
+
 ## 4. Models and config
 
 All LLM calls go through **LiteLLM** so providers are swappable. Models are set in `config.yaml`, never hardcoded:
@@ -124,6 +150,28 @@ prompt_versions:            # one version per prompt; render_prompt loads {name}
 ```
 
 Because the Claude 5.5 models only accept temperature 1, pipeline results are not fully deterministic across runs.
+
+Engine switch and Decision settings (same file):
+
+```yaml
+engine: claude                # claude | gemini_hybrid (section 3.1)
+decision:
+  model: gemini-decision-1
+  usd_per_million_input_tokens: 0.10   # output is free
+  concurrency: 16             # its own semaphore
+  rpm: 1000                   # simple requests-per-minute limiter
+  max_tokens_per_call: 240000 # API limit 262,144 including all questions
+  thresholds: {front_matter: 0.5, secondary: 0.25, same_character: 0.5, spoiler: 0.5}
+hybrid_prompt_versions:       # extra prompts and overrides, used and hashed only with gemini_hybrid
+  extract: v4
+  decision_segment: v1
+  # ...
+```
+
+- Decision calls are the one exception to "everything through LiteLLM": they go through `llm.decide()` (SDK `google-genai`, `client.aio.decisions.create`, API version `v1beta`), because LiteLLM has no Decisions endpoint. `decide()` validates limits (1 to 1,000 questions, 2 to 255 options or levels), splits oversized requests and merges the answers, retries 429 and 5xx with backoff, and raises `DecisionBlocked` on a safety block.
+- `GEMINI_API_KEY` must belong to a paid-tier project: free-tier data is used by Google to improve its products, and the books are copyrighted.
+- Decision calls are logged to `logs/calls.jsonl` like every other call, with `provider`, `questions` (count) and 0 output tokens, and are included in `track_usage()`.
+- Decision question wording lives in `backend/prompts/decision_*_v*.md`: one `---BLOCK key---` per question, body in YAML (`kind`, `text`, `options` or `levels`, `catch_all` or `exhaustive`).
 
 - API keys only in `.env` (`ANTHROPIC_API_KEY`, optionally `GEMINI_API_KEY`, `OPENAI_API_KEY`). Never sent to the frontend, never logged.
 - Use JSON / structured output where the provider supports it. Always validate with pydantic.
@@ -176,6 +224,18 @@ Because the Claude 5.5 models only accept temperature 1, pipeline results are no
 
 Also keep `sentences.json` (ID to text and chapter) next to it for highlighting.
 
+With engine `gemini_hybrid`:
+- Extraction (`extract_v4`) returns only the generative fields of the segment above; the labels (`narrative_mode`, `kind`, `time_frame`, `emotional_level`, `reader_feeling`, character `presence` / `role` / `emotion`, `evidence_quote`) are filled in by the label stage. The final `book.json` has the same segment shape for both engines.
+- Each segment may carry an optional `decision` object with the top probabilities of its labels (for evaluation; the frontend ignores it). Segment `confidence` is set from them.
+- `stats` also has `decision_calls`, `fallbacks` and `storyline_stretches` (separate stretches per storyline). `versions` also has `engine`.
+
+### Decision question and result (`backend/schemas.py`)
+
+```
+DecisionQuestion {key, kind: yes_no | choice | score, text, options: {id: description}, levels: [description], catch_all, exhaustive}
+DecisionResult   {answers: {key: {kind, probabilities, top, top_probability, score}}, input_tokens, cost_usd, calls}
+```
+
 ## 6. Trailer
 
 Selection in code, not by the model:
@@ -222,10 +282,14 @@ Labels follow the profile table in 2.6. Empty and error states: DRM error, unsup
 ```
 backend/
   ingest/        epub.py, txt.py, chapters.py, cleanup.py
-  pipeline/      profile.py, sentences.py, chunk.py, extract.py, validate.py, merge.py, storylines.py, trailer.py, run.py
-  prompts/       front_matter_v1.md, profile_v1.md, extract_v1.md, merge_v1.md, storylines_v1.md, trailer_v1.md
+  pipeline/      profile.py, sentences.py, chunk.py, extract.py, validate.py, merge.py, storylines.py, trailer.py, run.py,
+                 decisions.py (builds Decision questions from prompt files), label.py (per-segment labels, gemini_hybrid)
+  prompts/       front_matter_v1.md, profile_v1.md, extract_v1.md, merge_v1.md, storylines_v1.md, trailer_v1.md,
+                 gemini_hybrid only: extract_v4.md, reader_why_v1.md, label_segment_v1.md, storylines_names_v1.md,
+                 decision_profile_v1.md, decision_segment_v1.md, decision_merge_v1.md, decision_storyline_v1.md, decision_trailer_v1.md
+  scripts/       decision_smoke.py (one live Decisions API call on an invented paragraph)
   schemas.py     pydantic models
-  llm.py         LiteLLM wrapper: retries, JSON validation, cost logging
+  llm.py         call(): LiteLLM wrapper (retries, JSON validation, cost logging); decide(): Gemini Decisions API adapter
   api.py         FastAPI app
   cli.py         command line entry points
   cache/
