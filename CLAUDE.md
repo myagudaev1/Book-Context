@@ -162,6 +162,7 @@ decision:
   rpm: 1000                   # simple requests-per-minute limiter
   max_tokens_per_call: 240000 # API limit 262,144 including all questions
   thresholds: {front_matter: 0.5, secondary: 0.25, same_character: 0.5, spoiler: 0.5}
+hybrid_concurrency: 16        # parallel Claude calls with gemini_hybrid; `concurrency` stays for engine claude
 hybrid_prompt_versions:       # extra prompts and overrides, used and hashed only with gemini_hybrid
   extract: v4
   decision_segment: v1
@@ -285,13 +286,15 @@ backend/
   pipeline/      profile.py, sentences.py, chunk.py, extract.py, validate.py, merge.py, storylines.py, trailer.py, run.py,
                  decisions.py (builds Decision questions from prompt files), label.py (per-segment labels, gemini_hybrid)
   prompts/       front_matter_v1.md, profile_v1.md, extract_v1.md, merge_v1.md, storylines_v1.md, trailer_v1.md,
-                 gemini_hybrid only: extract_v4.md, reader_why_v1.md, label_segment_v1.md, storylines_names_v1.md,
-                 decision_profile_v1.md, decision_segment_v1.md, decision_merge_v1.md, decision_storyline_v1.md, decision_trailer_v1.md
+                 gemini_hybrid only: extract_v4.md, reader_why_v1.md, label_segment_v1.md, describe_characters_v1.md,
+                 storylines_names_v1.md, decision_front_matter_v1.md, decision_profile_v1.md, decision_segment_v1.md,
+                 decision_merge_v1.md, decision_storyline_v1.md, decision_trailer_v1.md
   scripts/       decision_smoke.py (one live Decisions API call on an invented paragraph)
   schemas.py     pydantic models
   llm.py         call(): LiteLLM wrapper (retries, JSON validation, cost logging); decide(): Gemini Decisions API adapter
   api.py         FastAPI app
-  cli.py         command line entry points
+  cli.py         command line entry points (`--engine` overrides config; `compare` writes reports/engine_comparison.md)
+  compare.py     engine comparison and run-to-run agreement, from cached results only
   cache/
   tests/
 frontend/

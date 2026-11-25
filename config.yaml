@@ -22,6 +22,12 @@ prompt_versions:
 # gemini_hybrid: closed-set classification goes to the Gemini Decisions API;
 #                Claude writes only the words (titles, summaries, names, trailer).
 engine: claude
+# Parallel Claude calls with engine gemini_hybrid. Extraction time is the number
+# of waves times the slowest chunk, so the hybrid engine runs all chunks of a
+# normal book at once. Measured account limits (Haiku and Sonnet): 5M input and
+# 1M output tokens per minute; a 75k-word book needs about 0.3M and 0.15M.
+# `concurrency` above is unchanged and still used by engine claude.
+hybrid_concurrency: 16
 decision:
   model: gemini-decision-1
   usd_per_million_input_tokens: 0.10   # output is free (no generated tokens)

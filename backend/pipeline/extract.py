@@ -14,7 +14,7 @@ import asyncio
 from typing import Callable
 
 from backend import llm
-from backend.config import active_engine, load_config, prompt_blocks, render_prompt
+from backend.config import active_engine, claude_concurrency, prompt_blocks, render_prompt
 from backend.pipeline.chunk import chunk_text
 from backend.schemas import Chunk, ChunkExtraction, NumberedBook, ProfileName, SlimChunkExtraction
 
@@ -29,7 +29,7 @@ async def extract_chunks(
     on_progress: Progress | None = None,
 ) -> dict[str, ChunkExtraction | None]:
     """Extract all chunks in parallel. A failed chunk maps to None."""
-    semaphore = asyncio.Semaphore(load_config().concurrency)
+    semaphore = asyncio.Semaphore(claude_concurrency())
     done = 0
 
     async def one(chunk: Chunk) -> ChunkExtraction | None:

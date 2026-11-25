@@ -467,11 +467,18 @@ async def decide_groups(entries: dict[str, dict], segments: list[Segment]) -> li
         groups.append(
             MergedCharacter(
                 name=name,
-                type="narrator" if "narrator" in types else types.most_common(1)[0][0],
+                # "narrator" only when most mentions say so: a character who tells
+                # one story inside the book (a letter, a told tale) stays a character.
+                type="narrator" if types["narrator"] * 2 >= sum(types.values()) else _main_type(types),
                 locals=[entries[norm]["key"] for norm in cluster],
             )
         )
     return groups
+
+
+def _main_type(types: Counter) -> str:
+    rest = Counter({t: n for t, n in types.items() if t != "narrator"})
+    return rest.most_common(1)[0][0] if rest else "narrator"
 
 
 class CharacterDescription(BaseModel):

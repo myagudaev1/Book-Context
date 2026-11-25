@@ -91,6 +91,12 @@ def agreement(a: Book, b: Book, order: dict[str, int] | None) -> dict[str, float
         narrative_mode_same=share(lambda x, y: x.narrative_mode == y.narrative_mode),
         kind_same=share(lambda x, y: x.kind == y.kind),
     )
+    # The same figure on segments with identical boundaries only: what is left
+    # when boundary differences are taken out.
+    identical = [(i, j) for i, j in pairs if spans_a[i] == spans_b[j]]
+    if identical:
+        same = sum(1 for i, j in identical if seg_a[i].reader_feeling.primary == seg_b[j].reader_feeling.primary)
+        result["reader_feeling_same_identical"] = round(100 * same / len(identical), 1)
     return result
 
 
@@ -256,6 +262,8 @@ def agreement_table(result: dict[str, float | int], name_a: str, name_b: str) ->
             f"| Valence: within 1 point | {result['valence_within_1']}% |",
             f"| Dominant emotion: same | {result['dominant_emotion_same']}% |",
             f"| Reader feeling (primary): same | {result['reader_feeling_same']}% |",
+            f"| Reader feeling (primary): same, identical ranges only | "
+            f"{_fmt(result.get('reader_feeling_same_identical'), 1, '%')} |",
             f"| Reader feeling: primary or secondary shared | {result['reader_feeling_overlap']}% |",
             f"| Narrative mode: same | {result['narrative_mode_same']}% |",
             f"| Kind: same | {result['kind_same']}% |",

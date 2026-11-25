@@ -6,7 +6,7 @@
     python -m backend.cli run <file>
     python -m backend.cli revalidate
     python -m backend.cli stats
-    python -m backend.cli compare <file> [<file> ...] [--stability RUN1.json RUN2.json]
+    python -m backend.cli compare <file> [<file> ...] [--stability RUN1.json RUN2.json]...
 
 `ingest`, `extract`, `run`, `revalidate` and `stats` take `--engine claude|gemini_hybrid`
 to override `engine` from config.yaml; `run --no-cache` analyses again (hybrid
@@ -89,8 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     compare = commands.add_parser("compare", help="write reports/engine_comparison.md for the given books")
     compare.add_argument("files", type=Path, nargs="+")
     compare.add_argument(
-        "--stability", type=Path, nargs=2, metavar=("RUN1", "RUN2"), default=None,
-        help="two saved book.json files of the same book and engine, for run-to-run agreement",
+        "--stability", type=Path, nargs=2, metavar=("RUN1", "RUN2"), action="append", default=None,
+        help="two saved book.json files of the same book and engine, for run-to-run agreement (repeatable)",
     )
     for command in (ingest, extract, run, revalidate, stats):
         command.add_argument(
@@ -344,7 +344,7 @@ def _stats() -> int:
     return 0
 
 
-def _compare(files: list[Path], stability: list[Path] | None) -> int:
+def _compare(files: list[Path], stability: list[list[Path]] | None) -> int:
     """reports/engine_comparison.md from the cached results of both engines."""
     from backend import compare as cmp
     from backend.llm import LOG_PATH
@@ -373,9 +373,9 @@ def _compare(files: list[Path], stability: list[Path] | None) -> int:
         sections += cmp.book_section(claude, hybrid, order, LOG_PATH)
         print(f"compared      {hybrid.meta.title}")
     lines += cmp.summary_table(rows) + sections
-    if stability:
-        first, second = (Book.model_validate_json(p.read_text(encoding="utf-8")) for p in stability)
-        sentence_files = [p.with_name(p.stem + "_sentences.json") for p in stability]
+    for pair in stability or []:
+        first, second = (Book.model_validate_json(p.read_text(encoding="utf-8")) for p in pair)
+        sentence_files = [p.with_name(p.stem + "_sentences.json") for p in pair]
         order = cmp.shared_order(*sentence_files)
         lines += cmp.stability_section(second.meta.title, first, second, order)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)

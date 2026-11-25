@@ -92,8 +92,8 @@ def test_union_find_order_threshold_and_on_scene_guard():
 
 def test_hybrid_merge_end_to_end(monkeypatch):
     segments = book(
-        ["Holmes", "Watson"],
-        ["Sherlock Holmes", "Watson"],
+        ["Holmes", local("Watson", type="narrator")],
+        [local("Sherlock Holmes", type="narrator"), "Watson"],  # Holmes tells one story: still a character
         ["Holmes", "Mycroft Holmes"],
         [local("Narrator", type="narrator")],
     )
@@ -120,6 +120,7 @@ def test_hybrid_merge_end_to_end(monkeypatch):
     names = {c.name: c for c in characters}
     assert set(names) == {"Sherlock Holmes", "Watson", "Mycroft Holmes"}
     assert names["Sherlock Holmes"].segment_count == 3 and "Holmes" in names["Sherlock Holmes"].aliases
+    assert names["Sherlock Holmes"].type == "character"
     assert names["Watson"].type == "narrator" and names["Watson"].segment_count == 3  # Narrator resolved to Watson
     assert names["Sherlock Holmes"].description == "About Sherlock Holmes."
     assert local_map["holmes"] == local_map["sherlock holmes"] != local_map["mycroft holmes"]

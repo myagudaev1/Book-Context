@@ -43,6 +43,9 @@ class Config(BaseModel):
     chunk_tokens: int = 8000
     prompt_versions: dict[str, str]  # prompt name -> version, e.g. {"extract": "v1"}
     engine: Engine = "claude"
+    # Parallel Claude calls with engine gemini_hybrid (extraction, "why", label
+    # fallback). `concurrency` above stays the value for engine claude.
+    hybrid_concurrency: int = 16
     decision: DecisionConfig = DecisionConfig()
     # Extra or overriding prompt versions that apply only with engine gemini_hybrid.
     hybrid_prompt_versions: dict[str, str] = {}
@@ -69,6 +72,12 @@ def use_engine(engine: Engine | None) -> Iterator[None]:
         yield
     finally:
         _engine_override.reset(token)
+
+
+def claude_concurrency() -> int:
+    """How many Claude calls may run at once, for the engine in force."""
+    cfg = load_config()
+    return cfg.hybrid_concurrency if active_engine() == "gemini_hybrid" else cfg.concurrency
 
 
 def threshold(name: str) -> float:

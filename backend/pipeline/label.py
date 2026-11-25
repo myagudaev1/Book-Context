@@ -16,7 +16,7 @@ from typing import Callable, Literal, get_args
 from pydantic import BaseModel, Field
 
 from backend import llm
-from backend.config import decision_templates, load_config, render_prompt, threshold
+from backend.config import claude_concurrency, decision_templates, render_prompt, threshold
 from backend.pipeline.decisions import build_question
 from backend.pipeline.validate import Index
 from backend.schemas import (
@@ -284,7 +284,7 @@ async def label_segments(
 ) -> tuple[list[Segment], LabelStats]:
     """Label every segment, in parallel. Never raises for a single segment."""
     stats = LabelStats()
-    haiku = asyncio.Semaphore(load_config().concurrency)
+    haiku = asyncio.Semaphore(claude_concurrency())
     done = 0
 
     async def one(segment: Segment) -> Segment:
@@ -340,7 +340,7 @@ async def add_whys(
     segments: list[Segment], book_title: str, profile: ProfileName, stats: LabelStats | None = None
 ) -> list[Segment]:
     """One Haiku call per 25 segments writes each reader feeling's `why`."""
-    semaphore = asyncio.Semaphore(load_config().concurrency)
+    semaphore = asyncio.Semaphore(claude_concurrency())
     batches = [segments[i : i + WHY_BATCH] for i in range(0, len(segments), WHY_BATCH)]
 
     async def one(batch: list[Segment]) -> dict[str, str]:
