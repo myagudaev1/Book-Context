@@ -41,7 +41,7 @@ from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.config import prompts_hash
+from backend.config import prompts_hash, use_engine
 from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
@@ -77,9 +77,20 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("file", type=Path)
     run = commands.add_parser("run", help="run the full pipeline and print the results")
     run.add_argument("file", type=Path)
+    run.add_argument("--no-cache", action="store_true", help="analyse again even if a cached result exists")
+    for command in (ingest, extract, run):
+        command.add_argument(
+            "--engine", choices=["claude", "gemini_hybrid"], default=None,
+            help="override `engine` from config.yaml for this run",
+        )
     commands.add_parser("revalidate", help="re-check every cached book.json, no model calls")
     commands.add_parser("stats", help="write reports/metrics.md for every cached book")
     args = parser.parse_args(argv)
+    with use_engine(getattr(args, "engine", None)):
+        return _dispatch(args)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     try:
         if args.command == "ingest":
             asyncio.run(_ingest(args.file, use_llm=not args.no_llm))
@@ -101,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
 
 async def _prepare(path: Path, use_llm: bool):
     result = await ingest_file(path, use_llm=use_llm)
-    profile = await detect_profile(result.title, result.sections) if use_llm else None
+    profile = await detect_profile(result.title, result.sections, result.language_hint) if use_llm else None
     language = profile.language if profile else (result.language_hint or "en")
     has_chapters = result.detection_method != "none"
     book = number_sentences(result.sections, language=language, chapters=has_chapters)

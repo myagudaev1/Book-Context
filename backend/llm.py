@@ -15,7 +15,7 @@ import time
 import weakref
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator, Literal, TypeVar
 
@@ -42,6 +42,7 @@ class Usage:
     cost_usd: float = 0.0
     calls: int = 0
     decision_calls: int = 0  # the part of `calls` that went to the Decisions API
+    fallbacks: dict[str, int] = field(default_factory=dict)  # stage -> Decision calls replaced by Claude
 
 
 _usage: contextvars.ContextVar[Usage | None] = contextvars.ContextVar("llm_usage", default=None)
@@ -56,6 +57,13 @@ def track_usage() -> Iterator[Usage]:
         yield usage
     finally:
         _usage.reset(token)
+
+
+def note_fallback(stage: str, count: int = 1) -> None:
+    """Record that a Decision step of `stage` fell back to the Claude path."""
+    tracker = _usage.get()
+    if tracker is not None:
+        tracker.fallbacks[stage] = tracker.fallbacks.get(stage, 0) + count
 
 
 class LLMError(Exception):

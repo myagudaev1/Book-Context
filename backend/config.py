@@ -1,10 +1,12 @@
 """Loads config.yaml and prompt files. Kept free of heavy imports."""
 
+import contextvars
 import hashlib
 import re
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 import yaml
 from pydantic import BaseModel
@@ -52,14 +54,31 @@ def load_config() -> Config:
         return Config.model_validate(yaml.safe_load(f))
 
 
+_engine_override: contextvars.ContextVar[Engine | None] = contextvars.ContextVar("engine", default=None)
+
+
 def active_engine() -> Engine:
-    return load_config().engine
+    return _engine_override.get() or load_config().engine
+
+
+@contextmanager
+def use_engine(engine: Engine | None) -> Iterator[None]:
+    """Run a block with another engine than config.yaml says (CLI flag, tests)."""
+    token = _engine_override.set(engine)
+    try:
+        yield
+    finally:
+        _engine_override.reset(token)
+
+
+def threshold(name: str) -> float:
+    return load_config().decision.thresholds[name]
 
 
 def active_prompt_versions(engine: Engine | None = None) -> dict[str, str]:
     """Prompt versions in force for the engine. `claude` uses `prompt_versions` unchanged."""
     cfg = load_config()
-    engine = cfg.engine if engine is None else engine
+    engine = active_engine() if engine is None else engine
     if engine == "claude":
         return dict(cfg.prompt_versions)
     return {**cfg.prompt_versions, **cfg.hybrid_prompt_versions}

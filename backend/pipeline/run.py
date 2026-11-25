@@ -148,7 +148,7 @@ async def _run(
             detected = previous
         else:
             with stage("profiling", "Detecting the kind of book"):
-                detected = await detect_profile(result.title, result.sections)
+                detected = await detect_profile(result.title, result.sections, result.language_hint)
         profile = BookProfile(
             profile=profile_override or detected.profile,
             genre=detected.genre,

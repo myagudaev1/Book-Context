@@ -11,7 +11,8 @@ import re
 from typing import Literal
 
 from backend import llm
-from backend.config import render_prompt
+from backend.config import active_engine, render_prompt, threshold
+from backend.pipeline.decisions import build_question
 from backend.schemas import FrontMatterVerdict, RawBook, RemovedSection, Section, TocEntry
 
 LlmCheck = Literal["done", "skipped", "failed"]
@@ -167,6 +168,11 @@ async def _llm_check(
     candidates = [
         index for index in dict.fromkeys(edge) if sections[index].words / total <= MAX_CHECKED_SHARE
     ]
+    if candidates and active_engine() == "gemini_hybrid":
+        try:
+            return await _decision_check(book_title, sections, kept, candidates), "done"
+        except llm.LLMError:
+            llm.note_fallback("front_matter")  # safety block or API failure: ask Haiku instead
     answers = await asyncio.gather(
         *(_ask(book_title, sections[index], kept.index(index) + 1, len(kept)) for index in candidates),
         return_exceptions=True,
@@ -181,6 +187,34 @@ async def _llm_check(
         elif answer.is_matter:
             matter[index] = answer
     return matter, "failed" if failed else "done"
+
+
+async def _decision_check(
+    book_title: str, sections: list[Section], kept: list[int], candidates: list[int]
+) -> dict[int, FrontMatterVerdict]:
+    """One Decision call: every candidate excerpt in the shared input, one yes/no per section."""
+    parts = [f"Book title: {book_title}", "Excerpts from sections at the two ends of the uploaded book file:"]
+    questions = []
+    for n, index in enumerate(candidates, start=1):
+        section = sections[index]
+        number = kept.index(index) + 1
+        side = "near the start" if number <= CHECK_SECTIONS else "near the end"
+        parts.append(
+            f"=== Section S{n} (section {number} of {len(kept)}, {side} of the file; "
+            f"title: {section.title or 'none'}; {section.words} words) ===\n{_excerpt(section)}"
+        )
+        questions.append(build_question("decision_front_matter", "is_matter", f"S{n}", label=f"S{n}"))
+    result = await llm.decide("front_matter", "\n\n".join(parts), questions)
+    cutoff = threshold("front_matter")
+    return {
+        index: FrontMatterVerdict(is_matter=True, label="")
+        for n, index in enumerate(candidates, start=1)
+        if result.answers[f"S{n}"].p_yes > cutoff
+    }
+
+
+def _excerpt(section: Section) -> str:
+    return " ".join("\n".join(section.paragraphs).split(" ")[:EXCERPT_WORDS])
 
 
 async def _ask(book_title: str, section: Section, number: int, count: int) -> FrontMatterVerdict:

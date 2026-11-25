@@ -35,4 +35,6 @@ decision:
     spoiler: 0.5
 # Used only with engine gemini_hybrid: extra prompts and overrides of prompt_versions.
 # They are part of prompts_hash only for that engine.
-hybrid_prompt_versions: {}
+hybrid_prompt_versions:
+  decision_front_matter: v1
+  decision_profile: v1
