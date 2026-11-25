@@ -46,3 +46,4 @@ hybrid_prompt_versions:
   describe_characters: v1
   storylines_names: v1
   decision_storyline: v1
+  decision_trailer: v1

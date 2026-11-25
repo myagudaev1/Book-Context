@@ -18,13 +18,20 @@ failing checks is kept (the regeneration on a tie) and whatever still fails is
 recorded in `trailer.warnings`: a trailer never fails the book. A shot citing
 an unselected segment loses the citation so no shot can point into the
 spoiler zone.
+
+Engine gemini_hybrid adds two Decision guards (spec section 3.1). Before
+writing, fiction only: candidates that reveal a twist, a death or the ending
+are dropped and the selection logic picks the next ones. After writing: the
+script must not reveal the ending and every shot's visual must match its
+source segment; a failed check joins the problems list above.
 """
 
 import json
 from collections import Counter
 
 from backend import llm
-from backend.config import prompt_blocks, render_prompt
+from backend.config import active_engine, prompt_blocks, render_prompt, threshold
+from backend.pipeline.decisions import build_question
 from backend.schemas import (
     BookMeta,
     BookProfile,
@@ -57,8 +64,10 @@ def select_segments(
     segments: list[BookSegment],
     characters: list[Character],
     storylines: list[Storyline],
+    exclude: set[str] | None = None,
 ) -> list[Pick]:
-    real = [s for s in segments if not s.synthetic]
+    """`exclude`: segment ids that must not be picked (spoilers found by the guard)."""
+    real = [s for s in segments if not s.synthetic and s.id not in (exclude or ())]
     if not real:
         return []
     if profile in FICTION_PROFILES:
@@ -217,9 +226,22 @@ async def make_trailer(
     storylines: list[Storyline],
     segments: list[BookSegment],
 ) -> Trailer:
-    picks = select_segments(profile.profile, segments, characters, storylines)
+    hybrid = active_engine() == "gemini_hybrid"
+    fiction = profile.profile in FICTION_PROFILES
+    if hybrid and fiction:
+        picks = await select_without_spoilers(profile.profile, segments, characters, storylines)
+    else:
+        picks = select_segments(profile.profile, segments, characters, storylines)
     selected = [s.id for s, _ in picks]
-    structure = "fiction" if profile.profile in FICTION_PROFILES else "expository"
+    by_id = {s.id: s for s, _ in picks}
+    structure = "fiction" if fiction else "expository"
+
+    async def check(candidate: TrailerScript) -> list[str]:
+        found = trailer_problems(candidate, selected, author_known=bool(meta.author))
+        if hybrid:
+            found += await script_guard_problems(candidate, by_id, fiction)
+        return found
+
     messages = render_prompt(
         "trailer",
         book=book_line(meta),
@@ -233,7 +255,7 @@ async def make_trailer(
         segments=_picks_text(picks, characters),
     )
     script = await llm.call("trailer", "strong", messages, TrailerScript)
-    problems = trailer_problems(script, selected, author_known=bool(meta.author))
+    problems = await check(script)
     if problems:
         retry = [
             *messages,
@@ -245,7 +267,7 @@ async def make_trailer(
             },
         ]
         second = await llm.call("trailer", "strong", retry, TrailerScript)
-        second_problems = trailer_problems(second, selected, author_known=bool(meta.author))
+        second_problems = await check(second)
         if len(second_problems) <= len(problems):
             script, problems = second, second_problems
     shots = [
@@ -350,3 +372,94 @@ def _picks_text(picks: list[Pick], characters: list[Character]) -> str:
             }
         )
     return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+
+# ---------- engine gemini_hybrid: Decision guards ----------
+
+GUARD_ROUNDS = 3  # selection passes; each asks only about candidates not yet checked
+MIN_PICKS = 4  # never let the spoiler guard shrink the selection below this
+
+
+async def select_without_spoilers(
+    profile: str, segments: list[BookSegment], characters: list[Character], storylines: list[Storyline]
+) -> list[Pick]:
+    """Selection, then one Decision call over the candidates: those that reveal
+    a twist, a death or the ending are excluded and the selection logic runs
+    again to take the next ones (which are checked too, up to GUARD_ROUNDS).
+    If the guard cannot run, the plain selection is used."""
+    excluded: set[str] = set()
+    cleared: set[str] = set()
+    picks = select_segments(profile, segments, characters, storylines)
+    for _ in range(GUARD_ROUNDS):
+        unchecked = [s for s, _ in picks if s.id not in cleared]
+        if not unchecked:
+            break
+        shared = "Candidate passages for a book trailer, one JSON object per line:\n" + "\n".join(
+            json.dumps({"id": s.id, "title": s.title, "summary": s.summary, "quote": s.evidence_quote}, ensure_ascii=False)
+            for s in unchecked
+        )
+        questions = [
+            build_question("decision_trailer", "spoiler", f"c{n}", segment=s.id, title=s.title)
+            for n, s in enumerate(unchecked)
+        ]
+        try:
+            answers = (await llm.decide("trailer_guard", shared, questions)).answers
+        except llm.LLMError:
+            llm.note_fallback("trailer_guard")
+            break
+        spoilers = {s.id for n, s in enumerate(unchecked) if answers[f"c{n}"].p_yes > threshold("spoiler")}
+        cleared |= {s.id for s in unchecked} - spoilers
+        if not spoilers:
+            break
+        excluded |= spoilers
+        again = select_segments(profile, segments, characters, storylines, exclude=excluded)
+        if len(again) < MIN_PICKS:  # too little left: keep what is known to be clean, if enough
+            clean = [pick for pick in picks if pick[0].id not in excluded]
+            return clean if len(clean) >= MIN_PICKS else picks
+        picks = again
+    return [pick for pick in picks if pick[0].id not in excluded] or picks
+
+
+def script_text(script: TrailerScript) -> str:
+    lines = [f"Trailer logline: {script.logline}"]
+    for n, shot in enumerate(script.shots, start=1):
+        lines.append(
+            f"Shot {n} ({shot.timecode_start:g}s to {shot.timecode_end:g}s). Visual: {shot.visual} "
+            f"Voiceover: {shot.voiceover or 'none'} On-screen text: {shot.on_screen_text or 'none'}"
+        )
+    return "\n".join(lines)
+
+
+async def script_guard_problems(
+    script: TrailerScript, selected: dict[str, BookSegment], fiction: bool
+) -> list[str]:
+    """One Decision call on the written script. Returns problems in the
+    wording the regeneration prompt uses; none if the guard cannot run."""
+    questions = []
+    if fiction:
+        questions.append(build_question("decision_trailer", "reveals_ending", "ending"))
+    for n, shot in enumerate(script.shots, start=1):
+        source = selected.get(shot.source_segment_id or "")
+        if source is not None:
+            questions.append(
+                build_question("decision_trailer", "shot_matches", f"shot{n}", shot=str(n), summary=source.summary)
+            )
+    if not questions:
+        return []
+    try:
+        answers = (await llm.decide("trailer_check", script_text(script), questions)).answers
+    except llm.LLMError:
+        llm.note_fallback("trailer_check")
+        return []
+    problems = []
+    cutoff = threshold("spoiler")
+    if "ending" in answers and answers["ending"].p_yes > cutoff:
+        problems.append("The script reveals how the story ends; a trailer must not. Remove the ending.")
+    for n, shot in enumerate(script.shots, start=1):
+        answer = answers.get(f"shot{n}")
+        if answer is not None and answer.p_yes < 0.5:
+            problems.append(
+                f"Shot {n}'s visual does not match its source segment {shot.source_segment_id}; "
+                "show what that segment's summary describes."
+            )
+    return problems
