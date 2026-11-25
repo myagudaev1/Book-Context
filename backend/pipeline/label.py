@@ -11,7 +11,7 @@ generative: one Haiku call per 25 segments (`reader_why_v1`).
 """
 
 import asyncio
-from typing import Callable, Literal, get_args
+from typing import Callable, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, Field
 
@@ -345,7 +345,16 @@ def default_why(segment: Segment) -> str:
 async def add_whys(
     segments: list[Segment], book_title: str, profile: ProfileName, stats: LabelStats | None = None
 ) -> list[Segment]:
-    """One Haiku call per 25 segments writes each reader feeling's `why`."""
+    """`write_whys` then `apply_whys`, for callers that do not need them apart."""
+    return apply_whys(segments, await write_whys(segments, book_title, profile, stats))
+
+
+async def write_whys(
+    segments: list[Segment], book_title: str, profile: ProfileName, stats: LabelStats | None = None
+) -> dict[str, str]:
+    """One Haiku call per 25 segments writes each reader feeling's `why`.
+    Returns segment id -> sentence. Needs only the labelled segments, so the
+    pipeline runs it as a background task next to merge, storylines and trailer."""
     semaphore = asyncio.Semaphore(claude_concurrency())
     batches = [segments[i : i + WHY_BATCH] for i in range(0, len(segments), WHY_BATCH)]
 
@@ -369,9 +378,40 @@ async def add_whys(
     whys: dict[str, str] = {}
     for result in await asyncio.gather(*(one(batch) for batch in batches)):
         whys.update(result)
+    return whys
+
+
+S = TypeVar("S", bound=Segment)
+
+
+def apply_whys(segments: list[S], whys: dict[str, str]) -> list[S]:
+    """Set every reader feeling's `why`. A synthetic frame (built by code after
+    labelling) takes the sentence of the most intense segment inside it that
+    shares its reader feeling; a segment without a sentence gets a plain default."""
+    children: dict[str, list[S]] = {}
+    for s in segments:
+        if s.parent_id:
+            children.setdefault(s.parent_id, []).append(s)
+
+    def inside(frame: S) -> list[S]:
+        found, stack = [], list(children.get(frame.id, []))
+        while stack:
+            s = stack.pop(0)
+            stack.extend(children.get(s.id, []))
+            if not s.synthetic:
+                found.append(s)
+        return found
+
+    def why_for(s: S) -> str:
+        if not s.synthetic:
+            return whys.get(s.id) or default_why(s)
+        real = [c for c in inside(s) if whys.get(c.id)]
+        same = [c for c in real if c.reader_feeling.primary == s.reader_feeling.primary] or real
+        if not same:
+            return default_why(s)
+        return whys[max(same, key=lambda c: c.emotional_level.intensity).id]
+
     return [
-        s.model_copy(
-            update={"reader_feeling": s.reader_feeling.model_copy(update={"why": whys.get(s.id) or default_why(s)})}
-        )
+        s.model_copy(update={"reader_feeling": s.reader_feeling.model_copy(update={"why": why_for(s)})})
         for s in segments
     ]

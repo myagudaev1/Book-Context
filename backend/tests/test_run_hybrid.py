@@ -143,3 +143,45 @@ def test_both_engines_cache_side_by_side(pipeline, monkeypatch):
     assert claude.stats.decision_calls == 0 and claude.stats.storyline_stretches == {}
     assert len(list(run_module.CACHE_DIR.glob("*.json"))) == 4  # two books, two sentence files
     assert asyncio.run(run_module.run_book(pipeline)) == hybrid  # the hybrid result is still there
+
+
+def test_hybrid_engine_uses_its_own_chunk_size_and_claude_does_not(pipeline, monkeypatch):
+    from backend import config
+
+    sizes = []
+    real_make_chunks = run_module.make_chunks
+
+    def spy(book, chunk_tokens=None):
+        sizes.append(chunk_tokens)
+        return real_make_chunks(book, chunk_tokens)
+
+    monkeypatch.setattr(run_module, "make_chunks", spy)
+    fakes.install(monkeypatch, decision_answer)
+    asyncio.run(run_module.run_book(pipeline))
+    monkeypatch.setattr(llm, "call", claude_call)
+    with use_engine("claude"):
+        asyncio.run(run_module.run_book(pipeline))
+    assert sizes == [config.load_config().hybrid_chunk_tokens, None]  # None = chunk_tokens, as before
+    assert config.load_config().chunk_tokens == 8000
+
+
+def test_why_task_is_cancelled_when_a_later_stage_fails(pipeline, monkeypatch):
+    fakes.install(monkeypatch, decision_answer)
+    state = {}
+
+    async def slow_call(stage, role, messages, schema):
+        if schema is WhyReply:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+        if schema is ThreadNames:
+            await asyncio.sleep(0.01)  # let the background task start its call
+            raise RuntimeError("storylines exploded")
+        return await hybrid_call(stage, role, messages, schema)
+
+    monkeypatch.setattr(llm, "call", slow_call)
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_module.run_book(pipeline))
+    assert state == {"cancelled": True}

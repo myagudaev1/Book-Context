@@ -36,7 +36,7 @@ from backend.pipeline.storylines import (
     storyline_stretches,
 )
 from backend.pipeline.trailer import FICTION_PROFILES, SPOILER_CUTOFF, make_trailer, trailer_problems
-from backend.pipeline.label import LabelStats, add_whys, label_segments
+from backend.pipeline.label import LabelStats, apply_whys, label_segments, write_whys
 from backend.pipeline.validate import (
     Index,
     finish_extraction,
@@ -148,6 +148,23 @@ async def _run(
     profile_override: ProfileName | None,
     previous: Profile | None = None,
 ) -> Book:
+    background: list[asyncio.Task] = []  # hybrid engine: Haiku calls that run next to later stages
+    try:
+        return await _run_stages(path, sha, report, profile_override, previous, background)
+    finally:
+        for task in background:
+            if not task.done():
+                task.cancel()
+
+
+async def _run_stages(
+    path: Path,
+    sha: str,
+    report: Progress,
+    profile_override: ProfileName | None,
+    previous: Profile | None,
+    background: list[asyncio.Task],
+) -> Book:
     cfg = load_config()
     hybrid = active_engine() == "gemini_hybrid"
     label_stats = LabelStats()
@@ -187,7 +204,8 @@ async def _run(
                 language=detected.language,
                 chapters=result.detection_method != "none",
             )
-            chunks = await asyncio.to_thread(make_chunks, book)
+            # The hybrid engine uses smaller chunks: more, shorter extraction calls in parallel.
+            chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens if hybrid else None)
 
             def progress(done: int, total: int) -> None:
                 report("extracting", done / total, f"extracting {done}/{total}")
@@ -208,8 +226,18 @@ async def _run(
                     report("extracting", done / total, f"labelling {done}/{total}")
 
                 pieces, label_stats = await label_segments(index, pieces, profile.profile, meta_title, labelled)
-            with stage("why", "Explaining reader feelings", shown_as="extracting"):
-                pieces = await add_whys(pieces, meta_title, profile.profile, label_stats)
+            # The "why" sentences need only the labelled segments. They are
+            # written in the background while merge, storylines and trailer run.
+
+            async def timed_whys() -> dict[str, str]:
+                started = time.perf_counter()
+                try:
+                    return await write_whys(pieces, meta_title, profile.profile, label_stats)
+                finally:
+                    seconds["why"] = round(time.perf_counter() - started, 2)
+
+            why_task = asyncio.create_task(timed_whys())
+            background.append(why_task)
             extraction = finish_extraction(index, pieces, failed, dropped, frames=profile.profile != "expository")
         if not extraction.segments:
             raise PipelineError("No contexts could be extracted from this book.")
@@ -226,6 +254,7 @@ async def _run(
                 describing = asyncio.create_task(
                     describe_characters(characters, local_map, resolved, meta_title, profile.profile)
                 )
+                background.append(describing)
             resolved = fold_frames(
                 resolved, lambda frame: local_map.get(normalize(frame.narrator))
             )
@@ -238,14 +267,9 @@ async def _run(
                 characters,
             )
         with stage("storylines", "Finding storylines"):
-            try:
-                storylines, assigned = await assign_storylines(
-                    segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
-                )
-            except BaseException:
-                if describing is not None:
-                    describing.cancel()
-                raise
+            storylines, assigned = await assign_storylines(
+                segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
+            )
             if describing is not None:
                 characters = await describing
             segments = [
@@ -266,6 +290,8 @@ async def _run(
         )
         with stage("trailer", "Writing the trailer"):
             trailer = await make_trailer(meta, profile, characters, storylines, segments)
+        if hybrid:
+            segments = apply_whys(segments, await why_task)
 
     real = [s for s in segments if not s.synthetic]
     output = Book(

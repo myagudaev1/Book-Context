@@ -46,6 +46,7 @@ class Config(BaseModel):
     # Parallel Claude calls with engine gemini_hybrid (extraction, "why", label
     # fallback). `concurrency` above stays the value for engine claude.
     hybrid_concurrency: int = 16
+    hybrid_chunk_tokens: int | None = None  # chunk size for gemini_hybrid; None = chunk_tokens
     decision: DecisionConfig = DecisionConfig()
     # Extra or overriding prompt versions that apply only with engine gemini_hybrid.
     hybrid_prompt_versions: dict[str, str] = {}

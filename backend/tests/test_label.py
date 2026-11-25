@@ -217,3 +217,16 @@ def test_apply_answers_is_pure(monkeypatch):
     segment = seg()
     run_labels([segment])
     assert segment.evidence_quote == "a quote" and segment.decision is None  # the input is not changed
+
+
+def test_apply_whys_gives_frames_the_sentence_of_their_strongest_matching_child():
+    from backend.pipeline.label import apply_whys
+    from backend.schemas import ReaderFeeling
+
+    frame = seg("f01").model_copy(update={"synthetic": True, "reader_feeling": ReaderFeeling(primary="fear", why="")})
+    calm = plain("c01-01", 0.0, 0.5, intensity=3, parent_id="f01")
+    scary = plain("c01-02", 0.5, 1.0, intensity=8, parent_id="f01", reader_feeling=ReaderFeeling(primary="fear", why=""))
+    lost = plain("c01-03", 0.5, 1.0, intensity=9)  # no sentence came back for it
+    out = apply_whys([frame, calm, scary, lost], {"c01-01": "Calm why.", "c01-02": "Scary why."})
+    assert [s.reader_feeling.why for s in out[:3]] == ["Scary why.", "Calm why.", "Scary why."]
+    assert out[3].reader_feeling.why.startswith("The passage leaves")
