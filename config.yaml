@@ -42,3 +42,5 @@ hybrid_prompt_versions:
   decision_segment: v1
   label_segment: v1
   reader_why: v1
+  decision_merge: v1
+  describe_characters: v1

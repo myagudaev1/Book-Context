@@ -13,14 +13,25 @@ character list and rewrites every segment's characters to global IDs.
    Poor Dad never merged), retries once with the problems listed, then
    repairs what is still wrong: duplicates keep their first group, missing
    names become characters of their own.
+
+Engine gemini_hybrid replaces steps 2 and 3 (spec section 3.1): code proposes
+candidate pairs of names, one Decision call answers "same person?" per pair,
+code joins the accepted pairs with union-find (never two names that are both
+on scene in one segment, never Rich Dad with Poor Dad), and one Haiku call
+describes the 8 most frequent characters. If the Decision call fails, the
+Sonnet path above runs instead.
 """
 
 import json
 import re
 from collections import Counter
 
+from pydantic import BaseModel, Field
+from rapidfuzz import fuzz
+
 from backend import llm
-from backend.config import render_prompt
+from backend.config import active_engine, render_prompt, threshold
+from backend.pipeline.decisions import build_question
 from backend.schemas import (
     Character,
     MergedCharacter,
@@ -165,6 +176,15 @@ async def merge_characters(
         segments=_segments_text(segments),
     )
     keys = {entry["key"] for entry in entries.values()}
+    if active_engine() == "gemini_hybrid":
+        try:
+            groups = await decide_groups(entries, segments)
+        except llm.LLMError:
+            llm.note_fallback("merge")  # blocked or failed: the Sonnet merge below
+        else:
+            characters, local_to_global = build_characters(groups, entries, keys)
+            characters = await describe_characters(characters, entries, local_to_global, segments, title, profile)
+            return characters, segments, local_to_global
     reply = await llm.call("merge", "strong", messages, MergeReply)
     problems = merge_problems(reply, entries)
     if problems:
@@ -305,3 +325,197 @@ def apply_merge(
             )
         result.append(list(refs.values()))
     return result
+
+
+# ---------- engine gemini_hybrid: pairs in code, Decision per pair, union-find ----------
+
+TITLE_WORDS = {
+    "mr", "mrs", "ms", "miss", "dr", "sir", "lady", "lord", "the", "a", "an", "of", "and", "old", "young",
+    "madame", "monsieur", "mademoiselle", "professor", "prof", "captain", "st", "de", "von", "van", "la", "le",
+}  # fmt: skip
+FUZZY_SAME = 85  # rapidfuzz ratio on normalized names
+TYPE_GROUP = {"group": "group", "animal": "animal"}  # every other type is a person
+DESCRIBED = 8  # characters that get a generated description
+SUMMARIES_PER_ENTRY = 2
+
+
+def name_words(name: str) -> set[str]:
+    """The words of a name that can identify someone (titles and articles dropped)."""
+    return {w for w in normalize(name).split() if w not in TITLE_WORDS and len(w) > 1}
+
+
+def _never_merge(names: list[str]) -> bool:
+    return any(any(a in n for n in names) and any(b in n for n in names) for a, b in NEVER_MERGE)
+
+
+def candidate_pairs(entries: dict[str, dict]) -> list[tuple[str, str]]:
+    """Pairs of local names (normalized) worth asking about: same type group
+    and a shared name word, one name inside the other name or its aliases, or
+    a fuzzy name similarity of at least 85."""
+    norms = list(entries)
+    words = {n: name_words(entries[n]["name"]) for n in norms}
+    aliases = {n: set(entries[n]["aliases"]) for n in norms}
+    pairs = []
+    for i, a in enumerate(norms):
+        for b in norms[i + 1 :]:
+            if TYPE_GROUP.get(entries[a]["type"], "person") != TYPE_GROUP.get(entries[b]["type"], "person"):
+                continue
+            if _never_merge([a, b]):
+                continue
+            contained = (
+                f" {a} " in f" {b} " or f" {b} " in f" {a} " or a in aliases[b] or b in aliases[a]
+                or any(f" {a} " in f" {x} " for x in aliases[b]) or any(f" {b} " in f" {x} " for x in aliases[a])
+            )
+            if words[a] & words[b] or contained or fuzz.ratio(a, b) >= FUZZY_SAME:
+                pairs.append((a, b))
+    return pairs
+
+
+def _on_scene_segments(segments: list[Segment]) -> dict[str, set[str]]:
+    seen: dict[str, set[str]] = {}
+    for segment in segments:
+        if segment.synthetic:
+            continue
+        for character in segment.characters:
+            if character.presence == "on_scene":
+                seen.setdefault(normalize(character.name), set()).add(segment.id)
+    return seen
+
+
+def _merge_input(entries: dict[str, dict], segments: list[Segment]) -> str:
+    summary = {s.id: s.summary for s in segments}
+    lines = ["Names found in the book, one entry per line:"]
+    for entry in entries.values():
+        aliases = ", ".join(list(entry["aliases"].values())[:8]) or "none"
+        firsts = " / ".join(summary[sid] for sid in entry["segments"][:SUMMARIES_PER_ENTRY] if sid in summary)
+        lines.append(
+            f"{_label(entry)}: name '{entry['name']}'; aliases: {aliases}; type: {entry['type']}; "
+            f"appears in {len(entry['segments'])} segments; first appearances: {firsts or 'none'}"
+        )
+    return "\n".join(lines)
+
+
+def _label(entry: dict) -> str:
+    return "C" + entry["key"][1:]  # L012 -> C012
+
+
+def join_pairs(
+    scored: list[tuple[str, str, float]], entries: dict[str, dict], on_scene: dict[str, set[str]], cutoff: float
+) -> list[list[str]]:
+    """Union-find over the accepted pairs, most probable first. A join is
+    refused when the two clusters hold names that are both on scene in one
+    segment (two people in one room are not one person) or a NEVER_MERGE pair.
+    Returns the clusters (lists of normalized names), in entry order."""
+    parent = {norm: norm for norm in entries}
+    members = {norm: [norm] for norm in entries}
+    scenes = {norm: set(on_scene.get(norm, ())) for norm in entries}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b, p in sorted(scored, key=lambda item: (-item[2], item[0], item[1])):
+        if p <= cutoff:
+            break
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            continue
+        if scenes[ra] & scenes[rb] or _never_merge(members[ra] + members[rb]):
+            continue
+        parent[rb] = ra
+        members[ra] += members.pop(rb)
+        scenes[ra] |= scenes.pop(rb)
+    return [members[norm] for norm in entries if norm in members]
+
+
+def _cluster_name(cluster: list[str], entries: dict[str, dict]) -> str:
+    """The fullest normal name: a proper name with the most name words (up to
+    3), then the most segments; a cluster of descriptions takes the most used."""
+
+    def rank(norm: str) -> tuple[int, int, int]:
+        name = entries[norm]["name"]
+        proper = name[:1].isupper() and "'s" not in name.replace("’", "'") and normalize(name) not in GENERIC_NAMES
+        return (int(proper), min(len(name_words(name)), 3) if proper else 0, len(entries[norm]["segments"]))
+
+    return entries[max(cluster, key=rank)]["name"]
+
+
+async def decide_groups(entries: dict[str, dict], segments: list[Segment]) -> list[MergedCharacter]:
+    """One Decision call (split automatically above 1,000 pairs), then union-find."""
+    pairs = candidate_pairs(entries)
+    scored: list[tuple[str, str, float]] = []
+    if pairs:
+        questions = [
+            build_question(
+                "decision_merge", "same", f"p{n}",
+                a=_label(entries[a]), name_a=entries[a]["name"], b=_label(entries[b]), name_b=entries[b]["name"],
+            )
+            for n, (a, b) in enumerate(pairs)
+        ]
+        answers = (await llm.decide("merge", _merge_input(entries, segments), questions)).answers
+        scored = [(a, b, answers[f"p{n}"].p_yes) for n, (a, b) in enumerate(pairs)]
+    clusters = join_pairs(scored, entries, _on_scene_segments(segments), threshold("same_character"))
+    groups = []
+    for cluster in clusters:
+        types = Counter()
+        for norm in cluster:
+            types.update(entries[norm]["types"])  # how often each type was seen for these names
+        name = _cluster_name(cluster, entries)
+        groups.append(
+            MergedCharacter(
+                name=name,
+                type="narrator" if "narrator" in types else types.most_common(1)[0][0],
+                locals=[entries[norm]["key"] for norm in cluster],
+            )
+        )
+    return groups
+
+
+class CharacterDescription(BaseModel):
+    id: str
+    description: str = Field(default="", max_length=400)
+
+
+class DescriptionReply(BaseModel):
+    items: list[CharacterDescription]
+
+
+async def describe_characters(
+    characters: list[Character],
+    entries: dict[str, dict],
+    local_to_global: dict[str, str],
+    segments: list[Segment],
+    title: str,
+    profile: str,
+) -> list[Character]:
+    """One Haiku call describes the 8 characters with the most segments; the
+    others keep an empty description. A failed call leaves all of them empty."""
+    top = characters[:DESCRIBED]  # build_characters orders by segment count
+    if not top:
+        return characters
+    summary = {s.id: s.summary for s in segments}
+    appears: dict[str, list[str]] = {}
+    for norm, cid in local_to_global.items():
+        appears.setdefault(cid, []).extend(entries[norm]["segments"])
+    order = {s.id: n for n, s in enumerate(segments)}
+    people = []
+    for c in top:
+        ids = sorted(set(appears.get(c.id, [])), key=lambda sid: order.get(sid, 0))
+        step = max(1, len(ids) // 4)
+        shown = [summary[sid] for sid in ids[::step][:4] if sid in summary]
+        people.append(
+            json.dumps(
+                {"id": c.id, "name": c.name, "aliases": c.aliases[:6], "type": c.type,
+                 "passages": c.segment_count, "summaries": shown},
+                ensure_ascii=False,
+            )
+        )
+    messages = render_prompt("describe_characters", title=title, profile=profile, people="\n".join(people))
+    try:
+        reply = await llm.call("describe", "cheap", messages, DescriptionReply)
+    except llm.LLMError:
+        return characters
+    described = {item.id: " ".join(item.description.split()) for item in reply.items}
+    return [c.model_copy(update={"description": described.get(c.id, "")}) if c in top else c for c in characters]
