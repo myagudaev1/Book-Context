@@ -272,3 +272,10 @@ def test_strong_starts_and_sentence_ends_add_the_end_cut():
     assert ends == {10: 11, 25: None}  # option "1" is the first listed sentence
     assert add_end_cuts([10, 20, 30], ends) == [10, 11, 20, 30]
     assert sentence_ends({}, {10: [11, 12]}) == {10: None}  # no answer: not placed
+
+
+def test_join_round_with_chain_joins_every_pair_above_the_threshold():
+    drafts = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24)]
+    result = join_round(drafts, {0: 0.9, 1: 0.95, 2: 0.6, 3: 0.7}, join=0.65, chain=True)
+    assert result.drafts == [(0, 14), (15, 24)]
+    assert result.changed == {0, 1} and len(result.events) == 3

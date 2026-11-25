@@ -61,6 +61,13 @@ def test_groups_overlap_by_one_so_every_pair_is_together_once():
 
 
 CHANGE_AT = {"P0004.S1": "place", "P0007.S1": "time", "P0010.S1": "embed_start", "P0011.S1": "embed_end"}
+SURE = {"embed_start", "embed_end"}  # these cuts score above thresholds.protect; place and time score 0.7
+
+
+def change_answer(q, kind):
+    if kind in SURE:
+        return fakes.choice(q, kind, 0.9)  # change probability about 0.98: a protected cut
+    return fakes.choice(q, kind, 0.6, second="same", p2=0.3)  # change probability 0.7: joinable
 
 
 def cur_of(q):
@@ -75,7 +82,9 @@ def first_end_option(q):
 def answer(q, shared):
     if q.key.startswith("c"):  # pass 1 change
         cur = cur_of(q)
-        return fakes.choice(q, CHANGE_AT[cur], 0.9) if cur in CHANGE_AT else fakes.choice(q, "same", 0.95)
+        return change_answer(q, CHANGE_AT[cur]) if cur in CHANGE_AT else fakes.choice(q, "same", 0.95)
+    if q.key.startswith("x"):  # sentence-level passage end: the fifth sentence (P0010.S1 -> P0011.S1)
+        return fakes.choice(q, "5", 0.95) if "5" in q.options else "later"
     if q.key.startswith("v"):  # pass 3 voice
         return 0.05
     if q.key.startswith("e"):  # pass 3 passage end
@@ -100,6 +109,8 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
     run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
     stages = [c["stage"] for c in calls]
     assert stages.count("seg_pass1") >= 1 and "seg_pass2" in stages and "seg_pass3" in stages
+    assert stages.count("seg_ends") == 1  # one strong passage start (P0010.S1)
+    assert run.end_cuts == {45: 50} and run.protected == [45, 50]
     # Pass 1 asked one question for every sentence but the first, each naming its sentence.
     q1 = [q for c in calls if c["stage"] == "seg_pass1" for q in c["questions"]]
     assert len(q1) == 59
@@ -118,7 +129,8 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
     data = seg.run_json(run, seg.Sentences.of(numbered))
     assert len(data["pass1"]["change"]) == 60 and data["pass1"]["change"][0] == {}
     assert data["pass2"][0]["events"] == []
-    assert set(data["stats"]) == {"pass1", "pass2", "pass3"}
+    assert set(data["stats"]) == {"pass1", "ends", "pass2", "pass3"}
+    assert data["pass1"]["end_cuts"] == {"45": 50} and data["pass1"]["protected"] == [45, 50]
     assert "Line 1" not in str({k: v for k, v in data.items() if k != "sentences"})  # no book text stored
 
 
@@ -130,9 +142,13 @@ def test_pass2_joins_a_wrong_cut_and_asks_again_only_around_it(monkeypatch):
         return answer(q, shared)
 
     calls = fakes.install(monkeypatch, answer2)
+    cfg = config.load_config().model_copy(deep=True)
+    cfg.segmenter_settings.pass2_rounds = 2
+    monkeypatch.setattr(seg, "load_config", lambda: cfg)
     run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
     rounds = [[q.key for q in c["questions"]] for c in calls if c["stage"] == "seg_pass2"]
-    assert sorted(k for r in rounds[:-1] for k in r) == ["j0", "j1", "j2", "j3"]  # round 1: every pair
+    # Round 1: every pair except the two across protected cuts (P0010.S1 and P0011.S1).
+    assert sorted(k for r in rounds[:-1] for k in r) == ["j0", "j1"]
     assert rounds[-1] == ["j0"]  # round 2: only the merged draft and its neighbour
     last = [c["input"] for c in calls if c["stage"] == "seg_pass2"][-1]
     assert "P0010.S1" not in last  # drafts away from the join are not shown again
@@ -216,3 +232,39 @@ def test_sentence_end_question_offers_the_next_sentences_and_later(monkeypatch):
     assert ends == {45: 50, 57: None}  # option 5 is the fifth sentence after the start (P0011.S1)
     assert run.sentence_listed[57] == [58, 59]  # near the end of the book, fewer options
     assert run.stats["ends"].questions == 2
+
+
+def test_a_sure_sentence_end_becomes_a_protected_cut(monkeypatch):
+    def answer_end(p_end):
+        def answer3(q, shared):
+            if q.key.startswith("c") and cur_of(q) == "P0011.S1":
+                return fakes.choice(q, "same", 0.95)  # pass 1 misses where the flashback ends
+            if q.key.startswith("x"):
+                return fakes.choice(q, "3", p_end)  # it ends before P0010.S4
+            return answer(q, shared)
+        return answer3
+
+    calls = fakes.install(monkeypatch, answer_end(0.95))
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    assert run.cuts == [15, 30, 45] and run.end_cuts == {45: 48} and run.protected == [45, 48]
+    asked = sorted(q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"])
+    assert asked == ["j0", "j1"]  # never across P0010.S1 or the new cut at P0010.S4
+    assert run.contexts[3] == (45, 47)  # 27 words, kept: a passage start is never merged away
+    calls.clear()
+    fakes.install(monkeypatch, answer_end(0.6), calls)
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    assert run.end_cuts == {45: 48} and run.protected == [45]  # placed, but not sure enough to protect
+    assert "j3" in [q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"]]
+
+
+def test_join_chain_joins_a_run_of_drafts_in_one_round(monkeypatch):
+    def joins_all(q, shared):
+        return 0.9 if q.key.startswith("j") else answer(q, shared)
+
+    for chain, first in ((False, (0, 29)), (True, (0, 44))):
+        fakes.install(monkeypatch, joins_all)
+        cfg = config.load_config().model_copy(deep=True)
+        cfg.segmenter_settings.join_chain = chain
+        monkeypatch.setattr(seg, "load_config", lambda: cfg)
+        run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+        assert run.contexts[0] == first

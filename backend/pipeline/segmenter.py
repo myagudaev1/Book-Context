@@ -7,10 +7,15 @@ how they nest; `context_builder` turns the answers into contexts. Three passes:
    and showing `context_tokens` before and after it: per sentence, "does a new
    context start here, and what changes first?". Cuts are kept only at local
    peaks of that probability;
+   For each strong start of a letter, flashback, dream or told story, one
+   small call asks at which of the next sentences the passage ends, and that
+   sentence becomes a cut too. Cuts at `thresholds.protect` or more (pass-1
+   change, or the end answer) are protected;
 2. join rounds over neighbouring drafts: "are these two drafts one context?",
-   joining the most probable pairs first and asking again only around each
-   join, at most `pass2_rounds` rounds; then a split check for drafts over
-   `max_context_words`;
+   never across a protected cut, joining the most probable pairs above
+   `thresholds.join` first (or every such pair, with `join_chain`) and asking
+   again only around each join, at most `pass2_rounds` rounds; then a split
+   check for drafts over `max_context_words`;
 3. groups of final contexts: "how does this context relate to the one before
    it?", "what kind of passage is it?" and "is it told by a different
    narrator?"; then, for every embedded passage, "where does it end?", and
@@ -170,6 +175,8 @@ class ContextRun:
     cuts: list[int] = field(default_factory=list)  # pass-1 cuts kept at local peaks
     sentence_end: dict[int, dict[str, float]] = field(default_factory=dict)  # sentence-level end answers, by start
     sentence_listed: dict[int, list[int]] = field(default_factory=dict)  # the sentences offered, by start
+    end_cuts: dict[int, int] = field(default_factory=dict)  # passage start -> sentence where it ends (added cut)
+    protected: list[int] = field(default_factory=list)  # cuts pass 2 never joins away
     pass2: list[dict] = field(default_factory=list)  # per join round: drafts, same, events
     splits: list[dict] = field(default_factory=list)  # per split round of oversized drafts
     merge_small: list[dict] = field(default_factory=list)
@@ -425,25 +432,37 @@ async def ask_splits(
 
 
 async def pass2(
-    book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, drafts: list[cb.Range], run: ContextRun
+    book: NumberedBook,
+    sents: Sentences,
+    title: str,
+    profile: ProfileName,
+    drafts: list[cb.Range],
+    protected: set[int],
+    run: ContextRun,
 ) -> list[cb.Range]:
+    """Join rounds, then the split check of oversized drafts. A pair whose
+    second draft starts at a `protected` sentence is never asked or joined."""
     cfg = load_config().segmenter_settings
     th = cfg.thresholds
     p_change = run.p_change()
     started = time.perf_counter()
-    pairs = set(range(len(drafts) - 1))
+
+    def open_pairs(drafts: list[cb.Range], pairs: set[int]) -> set[int]:
+        return {k for k in pairs if drafts[k + 1][0] not in protected}
+
+    pairs = open_pairs(drafts, set(range(len(drafts) - 1)))
     for round_no in range(1, cfg.pass2_rounds + 1):
         if not pairs:
             break
         same = await ask_joins(book, sents, title, profile, drafts, pairs, round_no, run)
-        result = cb.join_round(drafts, same, th["join"])
+        result = cb.join_round(drafts, same, th["join"], chain=cfg.join_chain)
         run.pass2.append(
             {"round": round_no, "drafts": [list(d) for d in drafts], "same": same, "events": result.events}
         )
         if not result.events:
             break
         drafts = result.drafts
-        pairs = cb.pairs_around(result.changed, len(drafts))
+        pairs = open_pairs(drafts, cb.pairs_around(result.changed, len(drafts)))
     too_big = cb.oversized(drafts, sents.words, cfg.max_context_words)
     for round_no in range(1, SPLIT_ROUNDS + 1):
         if not too_big:
@@ -598,15 +617,28 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
     run = ContextRun(n=len(sents.ids))
     await pass1(book, sents, title, profile, run)
     p_change = run.p_change()
+    types = run.change_types()
     run.candidates = len(cb.cuts_from_pass1(p_change, th["candidate"]))
-    run.cuts = cb.peak_cuts(p_change, run.change_types(), th["candidate"], cfg.peak_radius, cfg.min_cut_gap)
-    drafts = await pass2(book, sents, title, profile, cb.drafts_from_cuts(run.n, run.cuts), run)
+    run.cuts = cb.peak_cuts(p_change, types, th["candidate"], cfg.peak_radius, cfg.min_cut_gap)
+
+    # Strong starts of a letter, flashback, dream or told story: where does each end?
+    strength = list(p_change)  # how sure each cut is: pass 1, or the sentence-level end answer
+    starts = cb.strong_starts(run.cuts, p_change, types, th["passage_start"])
+    ends = await ask_sentence_ends(book, sents, title, starts, run) if starts else {}
+    for start, end in ends.items():
+        if end is not None:
+            run.end_cuts[start] = end
+            option = str(run.sentence_listed[start].index(end) + 1)
+            strength[end] = max(strength[end], run.sentence_end[start][option])
+    cuts = cb.add_end_cuts(run.cuts, ends)
+    run.protected = [c for c in cuts if strength[c] >= th["protect"]]
+    drafts = await pass2(book, sents, title, profile, cb.drafts_from_cuts(run.n, cuts), set(run.protected), run)
 
     embedded = {
         a for a, _ in drafts
         if a > 0 and run.change[a] and cb.change_type(run.change[a]) == cb.EMBED_START
     }
-    drafts, run.merge_small = cb.merge_small(drafts, sents.words, p_change, embedded, cfg.min_context_words)
+    drafts, run.merge_small = cb.merge_small(drafts, sents.words, strength, embedded, cfg.min_context_words)
     run.contexts = drafts
 
     await pass3(book, sents, title, profile, drafts, run)
@@ -685,7 +717,15 @@ def run_json(run: ContextRun, sents: Sentences) -> dict:
         "version": 2,
         "sentences": sents.ids,
         "windows": run.windows,
-        "pass1": {"change": run.change, "candidates": run.candidates, "cuts": run.cuts},
+        "pass1": {
+            "change": run.change,
+            "candidates": run.candidates,
+            "cuts": run.cuts,
+            "sentence_end": {str(k): v for k, v in run.sentence_end.items()},
+            "sentence_listed": {str(k): v for k, v in run.sentence_listed.items()},
+            "end_cuts": {str(k): v for k, v in run.end_cuts.items()},
+            "protected": run.protected,
+        },
         "pass2": run.pass2,
         "splits": run.splits,
         "merge_small": run.merge_small,

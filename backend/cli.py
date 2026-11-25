@@ -465,7 +465,9 @@ def print_segment_summary(data: dict) -> None:
               f"total {sum(words):,}")
     if data.get("version", 1) >= 2:
         p1 = data["pass1"]
-        print(f"pass 1:       {p1['candidates']} candidates, {len(p1['cuts'])} cuts at local peaks")
+        print(f"pass 1:       {p1['candidates']} candidates, {len(p1['cuts'])} cuts at local peaks; "
+              f"passage ends asked {len(p1.get('sentence_listed', {}))}, placed {len(p1.get('end_cuts', {}))}; "
+              f"protected cuts {len(p1.get('protected', []))}")
         joins = [sum(e["op"] == "join" for e in r["events"]) for r in data["pass2"]]
         splits = sum(e["op"] == "split" for r in data.get("splits", []) for e in r["events"])
         print(f"pass 2:       drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "

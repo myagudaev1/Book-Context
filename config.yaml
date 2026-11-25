@@ -41,7 +41,8 @@ segmenter_settings:
   window_tokens: 6000        # text each pass-1 window owns
   context_tokens: 300        # read-only text shown before and after each window
   group_tokens: 6000         # text per pass-2 and pass-3 call
-  pass2_rounds: 5            # join rounds; each re-asks only the pairs around its joins
+  pass2_rounds: 1            # join rounds; later rounds re-ask only the pairs around their joins (policy B: 1)
+  join_chain: false          # true: in a round every pair above `join` joins, so runs of drafts chain into one
   peak_radius: 3             # pass 1: a cut is kept only if it is the strongest change within 3 sentences each side
   min_cut_gap: 4             # pass 1: at least 4 sentences between cuts (a short letter or flashback keeps both ends)
   excerpt_tokens: 400        # pass 2 rounds after the first show long drafts as their first and last ~400 tokens
@@ -50,7 +51,8 @@ segmenter_settings:
   max_context_words: 2500    # larger contexts get the pass 2 split check; shorter embedded passages become one context
   thresholds:
     candidate: 0.3           # pass 1: probability of a change that proposes a cut
-    join: 0.5                # pass 2: two drafts are one context
+    join: 0.7                # pass 2: two drafts are one context (policy B)
+    protect: 0.9             # pass 1: a cut this strong (or a sentence-level end this sure) is never joined away
     split: 0.5               # pass 2: a draft holds more than one context
     voice: 0.5               # pass 3: a different narrator begins
     embedded_kind: 0.5       # pass 3: a letter, flashback, dream or told story counts as inside

@@ -125,33 +125,34 @@ class Pass2Result:
     events: list[dict] = field(default_factory=list)
 
 
-def join_round(drafts: list[Range], p_same: dict[int, float], join: float) -> Pass2Result:
+def join_round(drafts: list[Range], p_same: dict[int, float], join: float, chain: bool = False) -> Pass2Result:
     """One join round. `p_same[k]`: drafts k and k+1 are one context (only the
-    pairs asked this round). Pairs above `join` are joined from the most
-    probable down; a draft joins at most once per round, so separate pairwise
-    answers never chain a long run of drafts into one. `changed` holds the
-    merged drafts, whose neighbouring pairs the next round asks again."""
-    used: set[int] = set()
-    chosen: list[int] = []
-    for k in sorted((k for k, p in p_same.items() if p > join), key=lambda k: (-p_same[k], k)):
-        if k in used or k + 1 in used:
-            continue
-        chosen.append(k)
-        used |= {k, k + 1}
+    pairs asked this round). Without `chain`, pairs above `join` are joined
+    from the most probable down and a draft joins at most once per round, so
+    separate pairwise answers never chain a long run of drafts into one. With
+    `chain`, every pair above `join` joins and runs of drafts become one.
+    `changed` holds the merged drafts, whose neighbouring pairs a next round
+    asks again."""
+    above = {k for k, p in p_same.items() if p > join}
+    if chain:
+        joined = above
+    else:
+        joined, used = set(), set()
+        for k in sorted(above, key=lambda k: (-p_same[k], k)):
+            if k in used or k + 1 in used:
+                continue
+            joined.add(k)
+            used |= {k, k + 1}
     events: list[dict] = []
     out: list[Range] = []
     changed: set[int] = set()
-    joined = set(chosen)
-    k = 0
-    while k < len(drafts):
-        if k in joined:
-            events.append({"op": "join", "ranges": [list(drafts[k]), list(drafts[k + 1])], "p": round(p_same[k], 4)})
-            out.append((drafts[k][0], drafts[k + 1][1]))
+    for k, draft in enumerate(drafts):
+        if k - 1 in joined:  # this draft continues the one before
+            events.append({"op": "join", "ranges": [list(drafts[k - 1]), list(draft)], "p": round(p_same[k - 1], 4)})
+            out[-1] = (out[-1][0], draft[1])
             changed.add(len(out) - 1)
-            k += 2
             continue
-        out.append(drafts[k])
-        k += 1
+        out.append(draft)
     return Pass2Result(out, changed, events)
 
 
