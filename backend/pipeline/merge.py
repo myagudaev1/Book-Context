@@ -182,8 +182,9 @@ async def merge_characters(
         except llm.LLMError:
             llm.note_fallback("merge")  # blocked or failed: the Sonnet merge below
         else:
+            # Descriptions are written separately (`describe_characters`), so the
+            # pipeline can run that Haiku call next to the storyline stage.
             characters, local_to_global = build_characters(groups, entries, keys)
-            characters = await describe_characters(characters, entries, local_to_global, segments, title, profile)
             return characters, segments, local_to_global
     reply = await llm.call("merge", "strong", messages, MergeReply)
     problems = merge_problems(reply, entries)
@@ -484,21 +485,23 @@ class DescriptionReply(BaseModel):
 
 async def describe_characters(
     characters: list[Character],
-    entries: dict[str, dict],
     local_to_global: dict[str, str],
     segments: list[Segment],
     title: str,
     profile: str,
 ) -> list[Character]:
     """One Haiku call describes the 8 characters with the most segments; the
-    others keep an empty description. A failed call leaves all of them empty."""
-    top = characters[:DESCRIBED]  # build_characters orders by segment count
+    others keep their (empty) description. A failed call changes nothing.
+    `segments` are the narrator-resolved segments `merge_characters` returned."""
+    top = [c for c in characters[:DESCRIBED] if not c.description]  # ordered by segment count
     if not top:
         return characters
+    entries = local_entries(segments)
     summary = {s.id: s.summary for s in segments}
     appears: dict[str, list[str]] = {}
     for norm, cid in local_to_global.items():
-        appears.setdefault(cid, []).extend(entries[norm]["segments"])
+        if norm in entries:
+            appears.setdefault(cid, []).extend(entries[norm]["segments"])
     order = {s.id: n for n, s in enumerate(segments)}
     people = []
     for c in top:

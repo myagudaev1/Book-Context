@@ -11,6 +11,7 @@ from backend.pipeline.merge import (
     DescriptionReply,
     apply_merge,
     candidate_pairs,
+    describe_characters,
     join_pairs,
     local_entries,
     merge_characters,
@@ -111,6 +112,8 @@ def test_hybrid_merge_end_to_end(monkeypatch):
 
     monkeypatch.setattr(llm, "call", fake_call)
     characters, resolved, local_map = asyncio.run(merge_characters(segments, "Test", "narrative_fiction"))
+    assert not any(c.description for c in characters)  # written by describe_characters
+    characters = asyncio.run(describe_characters(characters, local_map, resolved, "Test", "narrative_fiction"))
     assert len(calls) == 1 and calls[0]["stage"] == "merge"
     assert "name 'Holmes'" in calls[0]["input"] and "first appearances: Summary 1. / Summary 3." in calls[0]["input"]
     assert all(q.kind == "yes_no" and "same person or entity" in q.text for q in calls[0]["questions"])
@@ -134,22 +137,20 @@ def test_only_the_top_8_get_a_description_and_a_failed_call_leaves_them_empty(mo
         return DescriptionReply(items=[{"id": r["id"], "description": "Someone."} for r in rows])
 
     monkeypatch.setattr(llm, "call", fake_call)
-    characters, _, _ = asyncio.run(merge_characters(segments, "Test", "narrative_fiction"))
+    merged, resolved, local_map = asyncio.run(merge_characters(segments, "Test", "narrative_fiction"))
+    characters = asyncio.run(describe_characters(merged, local_map, resolved, "Test", "narrative_fiction"))
     assert [bool(c.description) for c in characters] == [True] * 8 + [False] * 4
 
     async def failing(stage, role, messages, schema):
         raise llm.LLMError("down")
 
     monkeypatch.setattr(llm, "call", failing)
-    characters, _, _ = asyncio.run(merge_characters(segments, "Test", "narrative_fiction"))
+    characters = asyncio.run(describe_characters(merged, local_map, resolved, "Test", "narrative_fiction"))
     assert len(characters) == 12 and not any(c.description for c in characters)
 
 
 def test_no_candidate_pairs_means_no_decision_call(monkeypatch):
-    async def no_descriptions(stage, role, messages, schema):
-        return DescriptionReply(items=[])
-
-    monkeypatch.setattr(llm, "call", no_descriptions)  # llm.decide is not mocked: a call would fail
+    # Neither llm.decide nor llm.call is mocked: any model call would fail.
     characters, _, _ = asyncio.run(merge_characters(book(["Anna"], ["Boris"]), "Test", "narrative_fiction"))
     assert {c.name for c in characters} == {"Anna", "Boris"}
 

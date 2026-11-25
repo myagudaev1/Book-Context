@@ -130,3 +130,19 @@ def test_storyline_stretches_counts_separate_runs():
     assert storyline_stretches(segments) == {"st01": 3, "st02": 2, "st03": 1}
     staircase = [s.model_copy(update={"storyline_id": f"st0{1 + n // 3}"}) for n, s in enumerate(SEGMENTS)]
     assert storyline_stretches(staircase) == {"st01": 1, "st02": 1, "st03": 1}
+
+
+def test_too_few_named_threads_are_asked_for_again_once(monkeypatch):
+    asked = []
+
+    async def fake_call(stage, role, messages, schema):
+        asked.append(messages)
+        count = 2 if len(asked) == 1 else 3
+        return ThreadNames(storylines=[{"id": f"T{n}", "name": f"Thread {n}"} for n in range(1, count + 1)])
+
+    monkeypatch.setattr(llm, "call", fake_call)
+    picks = dict(zip(IDS, ["T1", "T1", "T2", "T2", "T1", "T3", "T3", "T2"]))
+    fakes.install(monkeypatch, lambda q, shared: picks[next(i for i in IDS if f"id {i}," in q.text)])
+    storylines, _ = asyncio.run(assign_storylines(SEGMENTS, [], "Test", "narrative_fiction", "Storylines"))
+    assert len(asked) == 2 and "You named 2 threads" in asked[1][-1]["content"]
+    assert len(storylines) == 3

@@ -6,6 +6,12 @@
     python -m backend.cli run <file>
     python -m backend.cli revalidate
     python -m backend.cli stats
+    python -m backend.cli compare <file> [<file> ...] [--stability RUN1.json RUN2.json]
+
+`ingest`, `extract`, `run`, `revalidate` and `stats` take `--engine claude|gemini_hybrid`
+to override `engine` from config.yaml; `run --no-cache` analyses again (hybrid
+only: the claude cache holds the demo results). `compare` reads the cached
+results of both engines for each book and writes reports/engine_comparison.md.
 
 `ingest` runs ingest -> profile -> sentence numbering -> chunking and prints the
 stats; `--no-llm` skips the two LLM stages (matter check and profile) for
@@ -78,13 +84,19 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser("run", help="run the full pipeline and print the results")
     run.add_argument("file", type=Path)
     run.add_argument("--no-cache", action="store_true", help="analyse again even if a cached result exists")
-    for command in (ingest, extract, run):
+    revalidate = commands.add_parser("revalidate", help="re-check every cached book.json, no model calls")
+    stats = commands.add_parser("stats", help="write reports/metrics.md for every cached book")
+    compare = commands.add_parser("compare", help="write reports/engine_comparison.md for the given books")
+    compare.add_argument("files", type=Path, nargs="+")
+    compare.add_argument(
+        "--stability", type=Path, nargs=2, metavar=("RUN1", "RUN2"), default=None,
+        help="two saved book.json files of the same book and engine, for run-to-run agreement",
+    )
+    for command in (ingest, extract, run, revalidate, stats):
         command.add_argument(
             "--engine", choices=["claude", "gemini_hybrid"], default=None,
             help="override `engine` from config.yaml for this run",
         )
-    commands.add_parser("revalidate", help="re-check every cached book.json, no model calls")
-    commands.add_parser("stats", help="write reports/metrics.md for every cached book")
     args = parser.parse_args(argv)
     with use_engine(getattr(args, "engine", None)):
         return _dispatch(args)
@@ -102,6 +114,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _revalidate()
         elif args.command == "stats":
             return _stats()
+        elif args.command == "compare":
+            return _compare(args.files, args.stability)
         else:
             asyncio.run(_run(args.file, force=args.no_cache))
     except (IngestError, PipelineError, LLMError) as err:
@@ -301,8 +315,8 @@ def _revalidate() -> int:
     if not paths:
         print("No cached books for the current prompt versions.")
     for path in paths:
-        book = Book.model_validate_json(path.read_text(encoding="utf-8"))
-        book = upgrade_cached(book, sources.get(path.stem.split("_")[0]))
+        loaded = Book.model_validate_json(path.read_text(encoding="utf-8"))
+        book = upgrade_cached(loaded, sources.get(path.stem.split("_")[0]))
         sentences_file = path.with_name(path.stem + "_sentences.json")
         order = list(json.loads(sentences_file.read_text(encoding="utf-8"))) if sentences_file.exists() else None
         try:
@@ -311,9 +325,10 @@ def _revalidate() -> int:
             failed += 1
             print(f"FAIL  {book.meta.title}: {err}")
             continue
-        text = fixed.model_dump_json(indent=1)
-        if text != path.read_text(encoding="utf-8"):  # repairs, or new fields to write
-            write_atomic(path, text)
+        # Rewrite only when the content changed. A file that merely lacks fields
+        # added to the schema later (the demo-v1 results) is left untouched.
+        if fixed != loaded:
+            write_atomic(path, fixed.model_dump_json(indent=1))
         print(f"PASS  {book.meta.title}: {len(fixes)} repair(s)")
         for fix in fixes:
             print(f"        {fix}")
@@ -327,6 +342,47 @@ def _stats() -> int:
     out.write_text(metrics_markdown(books), encoding="utf-8")
     print(f"metrics:      {out.relative_to(ROOT)}   ({len(books)} book(s))")
     return 0
+
+
+def _compare(files: list[Path], stability: list[Path] | None) -> int:
+    """reports/engine_comparison.md from the cached results of both engines."""
+    from backend import compare as cmp
+    from backend.llm import LOG_PATH
+
+    hashes = {engine: prompts_hash(engine=engine) for engine in ("claude", "gemini_hybrid")}
+    lines = [
+        "# Engine comparison: claude and gemini_hybrid",
+        "",
+        "Built by `python -m backend.cli compare` from the cached results of both engines. "
+        "No model calls, no book text. The claude results are the demo-v1 runs. " + cmp.DECISION_STAGES_NOTE,
+        "",
+    ]
+    rows, sections, missing = [], [], 0
+    for file in files:
+        sha = file_sha256(file)
+        paths = {engine: CACHE_DIR / f"{sha}_{h}.json" for engine, h in hashes.items()}
+        absent = [engine for engine, path in paths.items() if not path.exists()]
+        if absent:
+            missing += 1
+            print(f"skip          {file.name}: no cached result for {', '.join(absent)}")
+            continue
+        claude = Book.model_validate_json(paths["claude"].read_text(encoding="utf-8"))
+        hybrid = Book.model_validate_json(paths["gemini_hybrid"].read_text(encoding="utf-8"))
+        order = cmp.shared_order(*(p.with_name(p.stem + "_sentences.json") for p in paths.values()))
+        rows.append((claude, hybrid, cmp.agreement(claude, hybrid, order)))
+        sections += cmp.book_section(claude, hybrid, order, LOG_PATH)
+        print(f"compared      {hybrid.meta.title}")
+    lines += cmp.summary_table(rows) + sections
+    if stability:
+        first, second = (Book.model_validate_json(p.read_text(encoding="utf-8")) for p in stability)
+        sentence_files = [p.with_name(p.stem + "_sentences.json") for p in stability]
+        order = cmp.shared_order(*sentence_files)
+        lines += cmp.stability_section(second.meta.title, first, second, order)
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    out = REPORTS_DIR / "engine_comparison.md"
+    out.write_text("\n".join(lines), encoding="utf-8")
+    print(f"report:       {out.relative_to(ROOT)}")
+    return 1 if missing else 0
 
 
 def upgrade_cached(book: Book, source: Path | None) -> Book:

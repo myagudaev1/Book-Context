@@ -43,6 +43,17 @@ class Usage:
     calls: int = 0
     decision_calls: int = 0  # the part of `calls` that went to the Decisions API
     fallbacks: dict[str, int] = field(default_factory=dict)  # stage -> Decision calls replaced by Claude
+    cost_by_stage: dict[str, float] = field(default_factory=dict)  # log stage -> USD
+    calls_by_stage: dict[str, int] = field(default_factory=dict)
+
+    def add(self, stage: str, tokens_in: int, tokens_out: int, cost: float, decision: bool = False) -> None:
+        self.calls += 1
+        self.decision_calls += decision
+        self.tokens_in += tokens_in
+        self.tokens_out += tokens_out
+        self.cost_usd += cost
+        self.cost_by_stage[stage] = self.cost_by_stage.get(stage, 0.0) + cost
+        self.calls_by_stage[stage] = self.calls_by_stage.get(stage, 0) + 1
 
 
 _usage: contextvars.ContextVar[Usage | None] = contextvars.ContextVar("llm_usage", default=None)
@@ -143,10 +154,9 @@ async def _complete(
         cost = None  # model missing from LiteLLM's price map
     tracker = _usage.get()
     if tracker is not None:
-        tracker.calls += 1
-        tracker.tokens_in += getattr(usage, "prompt_tokens", 0) or 0
-        tracker.tokens_out += getattr(usage, "completion_tokens", 0) or 0
-        tracker.cost_usd += cost or 0.0
+        tracker.add(
+            stage, getattr(usage, "prompt_tokens", 0) or 0, getattr(usage, "completion_tokens", 0) or 0, cost or 0.0
+        )
     _log(
         stage,
         role,
@@ -387,10 +397,7 @@ async def _decide_once(stage: str, shared_input: str, questions: list[DecisionQu
     cost = tokens * cfg.usd_per_million_input_tokens / 1_000_000
     tracker = _usage.get()
     if tracker is not None:
-        tracker.calls += 1
-        tracker.decision_calls += 1
-        tracker.tokens_in += tokens
-        tracker.cost_usd += cost
+        tracker.add(stage, tokens, 0, cost, decision=True)
     _log_decision(stage, cfg.model, attempt, seconds, len(questions), input_tokens=tokens, cost_usd=cost)
     return DecisionResult(answers=answers, input_tokens=tokens, cost_usd=cost, calls=1)
 

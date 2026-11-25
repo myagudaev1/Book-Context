@@ -279,7 +279,19 @@ async def decide_storylines(
     messages = render_prompt(
         "storylines_names", title=title, profile=profile, label=label, low=str(low), high=str(high), segments=lines
     )
-    drafts = (await llm.call("storyline_names", "cheap", messages, ThreadNames)).storylines[:high]
+    reply = await llm.call("storyline_names", "cheap", messages, ThreadNames)
+    if len(reply.storylines) < low:  # one retry with the problem stated, like the Sonnet path
+        retry = [
+            *messages,
+            {"role": "assistant", "content": reply.model_dump_json()},
+            {
+                "role": "user",
+                "content": f"You named {len(reply.storylines)} threads; there must be {low} to {high}. "
+                "Split the broadest thread by what its segments are about. Reply again with the complete JSON object.",
+            },
+        ]
+        reply = await llm.call("storyline_names", "cheap", retry, ThreadNames)
+    drafts = reply.storylines[:high]
     if len(drafts) < low:
         raise llm.LLMError(f"storylines: only {len(drafts)} threads named, {low} needed")
     names = {f"T{n}": (d.name, d.description) for n, d in enumerate(drafts, start=1)}

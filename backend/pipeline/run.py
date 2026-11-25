@@ -25,7 +25,7 @@ from backend.config import ROOT, active_engine, active_prompt_versions, load_con
 from backend.ingest import ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
-from backend.pipeline.merge import apply_merge, merge_characters, normalize
+from backend.pipeline.merge import apply_merge, describe_characters, merge_characters, normalize
 from backend.pipeline.profile import detect_profile
 from backend.pipeline.sentences import number_sentences
 from backend.pipeline.storylines import (
@@ -218,6 +218,14 @@ async def _run(
             characters, resolved, local_map = await merge_characters(
                 extraction.segments, meta_title, profile.profile
             )
+            describing = None
+            if hybrid:
+                # One Haiku call for the top characters' descriptions. Only the
+                # trailer and the saved book need them, so it runs next to the
+                # storyline stage instead of in front of it.
+                describing = asyncio.create_task(
+                    describe_characters(characters, local_map, resolved, meta_title, profile.profile)
+                )
             resolved = fold_frames(
                 resolved, lambda frame: local_map.get(normalize(frame.narrator))
             )
@@ -230,9 +238,16 @@ async def _run(
                 characters,
             )
         with stage("storylines", "Finding storylines"):
-            storylines, assigned = await assign_storylines(
-                segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
-            )
+            try:
+                storylines, assigned = await assign_storylines(
+                    segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
+                )
+            except BaseException:
+                if describing is not None:
+                    describing.cancel()
+                raise
+            if describing is not None:
+                characters = await describing
             segments = [
                 s.model_copy(
                     update={
@@ -279,6 +294,8 @@ async def _run(
             cost_usd=round(usage.cost_usd, 4),
             seconds_by_stage=seconds,
             calls=usage.calls,
+            cost_by_stage={k: round(v, 5) for k, v in usage.cost_by_stage.items()},
+            calls_by_stage=dict(usage.calls_by_stage),
             decision_calls=usage.decision_calls,
             fallbacks=dict(usage.fallbacks),
             unlabelled_segments=label_stats.unlabelled,

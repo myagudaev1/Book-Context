@@ -483,6 +483,8 @@ class BookStats(BaseModel):
     cost_usd: float = 0.0
     seconds_by_stage: dict[str, float] = {}
     calls: int = 0  # provider calls of the run (0 in results saved before this field existed)
+    cost_by_stage: dict[str, float] = {}  # call-log stage -> USD (empty in older results)
+    calls_by_stage: dict[str, int] = {}
     # engine gemini_hybrid only
     decision_calls: int = 0
     fallbacks: dict[str, int] = {}  # stage -> Decision steps replaced by the Claude path
