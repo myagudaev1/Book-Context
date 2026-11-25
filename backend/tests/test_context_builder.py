@@ -4,11 +4,18 @@ from backend.pipeline.context_builder import (
     apply_pass2,
     build_tree,
     cuts_from_pass1,
+    depth,
     drafts_from_cuts,
+    fold_passages,
+    join_round,
     merge_small,
     open_contexts,
     oversized,
-    depth,
+    pairs_around,
+    passages,
+    peak_cuts,
+    reconcile_nest,
+    resolve_ends,
 )
 
 TH = {"voice": 0.5}
@@ -20,11 +27,11 @@ def p_change_with(n, cuts, high=0.9, low=0.05):
     return [high if i in cuts else low for i in range(n)]
 
 
-def tree(ranges, nest, voice=None, back=None, words=None, frames_allowed=True):
+def tree(ranges, nest, voice=None, back=None, words=None, frames_allowed=True, ends=None):
     n = len(ranges)
     return build_tree(
         ranges, nest, back or {}, voice or [0.0] * n, [None] * n,
-        words or [20] * (ranges[-1][1] + 1), TH, frames_allowed,
+        words or [20] * (ranges[-1][1] + 1), TH, frames_allowed, ends=ends,
     )
 
 
@@ -137,3 +144,114 @@ def test_frames_count_toward_depth():
 def test_expository_books_get_no_frames():
     t = tree([(0, 4), (5, 9), (10, 14)], [{}, I, C], voice=[0, 0.9, 0.1], frames_allowed=False)
     assert t.frames == [] and t.contexts()[1].parent == 0
+
+
+# ---------- B1: peaks, join rounds, embedded passages ----------
+
+SCENE, STORY, LETTER = {"scene": 0.9, "letter": 0.1}, {"story_within_story": 0.9, "scene": 0.1}, {"letter": 0.8, "scene": 0.2}
+
+
+def test_peak_picking_keeps_one_cut_per_cluster():
+    p = [0.0] * 30
+    p[10], p[11], p[12] = 0.6, 0.8, 0.5  # beats of one change: only the strongest stays
+    p[20], p[22] = 0.4, 0.45  # two candidates 2 apart: the stronger one
+    p[27] = 0.2  # under the candidate threshold
+    types = ["same"] + ["action"] * 29
+    assert cuts_from_pass1(p, 0.3) == [10, 11, 12, 20, 22]
+    assert peak_cuts(p, types, 0.3, radius=3, min_gap=4) == [11, 22]
+
+
+def test_min_gap_keeps_the_stronger_of_two_close_peaks():
+    p = [0.0] * 20
+    p[5], p[9] = 0.7, 0.9  # both local peaks with radius 3, but closer than 5 sentences
+    assert peak_cuts(p, ["action"] * 20, 0.3, radius=3, min_gap=5) == [9]
+
+
+def test_a_one_sentence_letter_keeps_its_start_and_its_end():
+    p = [0.0] * 20
+    p[10], p[11] = 0.9, 0.85
+    types = ["same"] * 20
+    types[10], types[11] = "embed_start", "embed_end"
+    assert peak_cuts(p, types, 0.3) == [10, 11]
+    assert peak_cuts(p, ["action"] * 20, 0.3) == [10]  # without the types, one cut swallows the other
+
+
+def test_join_round_joins_the_strongest_pair_first_and_never_chains():
+    drafts = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24)]
+    result = join_round(drafts, {0: 0.9, 1: 0.95, 2: 0.6, 3: 0.7}, join=0.5)
+    # 1+2 first (0.95); 0+1 and 2+3 touch it; 3+4 is free (0.7)
+    assert result.drafts == [(0, 4), (5, 14), (15, 24)]
+    assert result.changed == {1, 2}
+    assert [e["p"] for e in result.events] == [0.95, 0.7]
+    assert pairs_around(result.changed, len(result.drafts)) == {0, 1}
+    assert join_round(drafts, {0: 0.4}, join=0.5).events == []
+
+
+def test_reconcile_makes_a_told_story_inside_once():
+    nest = [{}, C, C, C, I, C]
+    kinds = [SCENE, SCENE, STORY, STORY, STORY, SCENE]
+    out, events = reconcile_nest(nest, kinds, 0.5)
+    assert passages(out) == [2]  # the first part opens the passage; later parts go on inside it
+    assert out[4] == {"continues": 1.0, "inside": 0.0, "returns": 0.0}
+    assert [(e["context"], e["to"]) for e in events] == [(2, "inside"), (4, "continues")]
+    weak = [SCENE, SCENE, {"story_within_story": 0.45, "scene": 0.55}, SCENE, SCENE, SCENE]
+    assert reconcile_nest(nest, weak, 0.5)[1] == []
+
+
+def test_resolve_ends_takes_the_answer_or_runs_on_through_embedded_contexts():
+    embedded = [False, False, True, True, True, True, True, True, True, False, False]
+    assert resolve_ends([2], {2: {"C4": 0.7, "C5": 0.1, "later": 0.2}}, embedded) == {2: 3}
+    # "later": past the 5 listed contexts (3 to 7), then on while the contexts are embedded
+    assert resolve_ends([2], {2: {"C4": 0.1, "later": 0.9}}, embedded) == {2: 9}
+    assert resolve_ends([2], {}, embedded) == {2: 9}  # not asked: the run of embedded contexts
+    assert resolve_ends([8], {8: {"later": 0.9}}, embedded[:9] + [True, True]) == {8: None}
+
+
+def test_fold_passages_makes_a_short_told_story_one_context():
+    ranges = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24), (25, 29)]
+    folded = fold_passages(ranges, {2: 5}, [10] * 30, max_words=200)
+    assert folded.ranges == [(0, 4), (5, 9), (10, 24), (25, 29)]
+    assert folded.members == [[0], [1], [2, 3, 4], [5]]
+    assert folded.ends == {2: 3}
+    assert folded.events[0]["op"] == "fold"
+    long = fold_passages(ranges, {2: 5}, [10] * 30, max_words=100)  # 150 words: kept in parts
+    assert long.ranges == ranges and long.ends == {2: 5} and long.events[0]["op"] == "keep_parts"
+    inner = fold_passages(ranges, {1: 4, 2: 3}, [10] * 30, max_words=200)  # a passage inside a folded one
+    assert inner.ranges == [(0, 4), (5, 19), (20, 24), (25, 29)] and inner.ends == {1: 2}
+
+
+def test_a_note_with_a_known_end_closes_right_after_itself():
+    # 0 scene, 1 the note (another writer), 2 and later: the story goes on.
+    ranges = [(0, 9), (10, 12), (13, 20), (21, 30), (31, 40)]
+    nest = [{}, I, C, C, C]
+    voice = [0, 0.9, 0.1, 0.1, 0.1]
+    stuck = tree(ranges, nest, voice)  # without a known end the note opens a frame that never closes
+    assert len(stuck.frames) == 1 and stuck.frames[0].members == [1, 2, 3, 4]
+    t = tree(ranges, nest, voice, ends={1: 2})
+    assert t.frames == []
+    assert shape(t) == [(0, 20, None, 0, None), (10, 12, 0, 0, None), (21, 30, None, 0, None), (31, 40, None, 0, None)]
+    assert [e["op"] for e in t.events] == ["end", "resume"]
+
+
+def test_a_return_before_the_passage_end_is_read_as_continues():
+    ranges = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24)]
+    t = tree(ranges, [{}, I, R, C, R], ends={1: 4})
+    assert [n.parent for n in t.contexts()] == [None, 0, 0, 0]  # 2 and 3 stay inside with 1
+    assert {"op": "ignore_return", "context": 2} in t.events
+    assert t.nodes[4].resumes == 0
+
+
+def test_a_told_story_in_parts_becomes_one_context_under_its_scene():
+    # 0 opening, 1 the scene with the listener, 2-4 the told story in three parts, 5 the scene goes on.
+    ranges = [(0, 9), (10, 12), (13, 20), (21, 30), (31, 40), (41, 50)]
+    nest, _ = reconcile_nest([{}, C, C, C, C, R], [SCENE, SCENE, STORY, STORY, STORY, SCENE], 0.5)
+    starts = passages(nest)
+    ends = resolve_ends(starts, {2: {"C6": 0.8, "later": 0.1}}, [False, False, True, True, True, False])
+    folded = fold_passages(ranges, ends, [10] * 51, max_words=2500)
+    first = [m[0] for m in folded.members]
+    t = build_tree(
+        folded.ranges, [nest[k] for k in first], {}, [0.0] * len(first), [None] * len(first),
+        [10] * 51, TH, True, 2500, ends=folded.ends,
+    )
+    assert shape(t) == [(0, 9, None, 0, None), (10, 50, None, 0, None), (13, 40, 1, 0, None)]
+    assert t.frames == [] and t.nodes[3].resumes == 1

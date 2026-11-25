@@ -463,9 +463,21 @@ def print_segment_summary(data: dict) -> None:
     if words:
         print(f"words:        min {words[0]}   median {words[len(words) // 2]}   max {words[-1]}   "
               f"total {sum(words):,}")
-    ops = Counter(e["op"] for round_ in data["pass2"] for e in round_["events"])
-    print(f"pass 2:       {len(data['pass2'])} round(s); drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
-          f"joins {ops['join']}, splits {ops['split']}; small merges {len(data['merge_small'])}")
+    if data.get("version", 1) >= 2:
+        p1 = data["pass1"]
+        print(f"pass 1:       {p1['candidates']} candidates, {len(p1['cuts'])} cuts at local peaks")
+        joins = [sum(e["op"] == "join" for e in r["events"]) for r in data["pass2"]]
+        splits = sum(e["op"] == "split" for r in data.get("splits", []) for e in r["events"])
+        print(f"pass 2:       drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
+              f"joins per round {joins}; splits {splits}; small merges {len(data['merge_small'])}")
+        p3 = data["pass3"]
+        folds = [e for e in (p3.get("folded") or {}).get("events", []) if e["op"] == "fold"]
+        print(f"pass 3:       {len(p3['contexts'])} contexts; reconciled {len(p3['reconcile'])}; "
+              f"passages {len(p3['ends'])}; folded {len(folds)}")
+    else:
+        ops = Counter(e["op"] for round_ in data["pass2"] for e in round_["events"])
+        print(f"pass 2:       {len(data['pass2'])} round(s); drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
+              f"joins {ops['join']}, splits {ops['split']}; small merges {len(data['merge_small'])}")
     for name, s in data["stats"].items():
         print(f"{name}:        {s['calls']} call(s), {s['questions']:,} questions, {s['tokens']:,} tokens, "
               f"${s['cost_usd']:.4f}, {s['seconds']:.1f}s")

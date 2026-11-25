@@ -32,10 +32,15 @@ class SegmenterConfig(BaseModel):
     window_tokens: int = 6000  # text each pass-1 window owns
     context_tokens: int = 300  # read-only text shown before and after a window
     group_tokens: int = 6000  # text per pass-2 / pass-3 call
-    pass2_rounds: int = 2
+    pass2_rounds: int = 5  # join rounds; each round re-asks only around its joins
+    peak_radius: int = 3  # pass 1: a cut must be the strongest change this many sentences on each side
+    min_cut_gap: int = 4  # pass 1: at least this many sentences between cuts (embedded passages excepted)
+    excerpt_tokens: int = 400  # pass 2 rounds after the first show longer drafts as their first and last ~400 tokens
     min_context_words: int = 60
     max_context_words: int = 2500
-    thresholds: dict[str, float] = {"candidate": 0.3, "join": 0.5, "split": 0.5, "voice": 0.5, "returns": 0.3}
+    thresholds: dict[str, float] = {
+        "candidate": 0.3, "join": 0.5, "split": 0.5, "voice": 0.5, "embedded_kind": 0.5, "returns": 0.3,
+    }
     prompt_versions: dict[str, str] = {}  # extra prompts, used and hashed only with segmenter decision
 
 

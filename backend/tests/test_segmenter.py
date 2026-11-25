@@ -63,12 +63,23 @@ def test_groups_overlap_by_one_so_every_pair_is_together_once():
 CHANGE_AT = {"P0004.S1": "place", "P0007.S1": "time", "P0010.S1": "embed_start", "P0011.S1": "embed_end"}
 
 
+def cur_of(q):
+    return re.search(r"At sentence (P\d+\.S\d+),", q.text).group(1)
+
+
+def first_end_option(q):
+    """The passage-end option nearest to the passage: it ends right after itself."""
+    return min((o for o in q.options if o != "later"), key=lambda o: int(o[1:]))
+
+
 def answer(q, shared):
     if q.key.startswith("c"):  # pass 1 change
-        cur = re.search(r"sentence (P\d+\.S\d+) continue", q.text).group(1)
+        cur = cur_of(q)
         return fakes.choice(q, CHANGE_AT[cur], 0.9) if cur in CHANGE_AT else fakes.choice(q, "same", 0.95)
-    if q.key.startswith("v"):
+    if q.key.startswith("v"):  # pass 3 voice
         return 0.05
+    if q.key.startswith("e"):  # pass 3 passage end
+        return first_end_option(q)
     if q.key.startswith("j"):  # pass 2 same: never join
         return 0.1
     if q.key.startswith("s"):  # pass 2 split: never split
@@ -89,9 +100,9 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
     run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
     stages = [c["stage"] for c in calls]
     assert stages.count("seg_pass1") >= 1 and "seg_pass2" in stages and "seg_pass3" in stages
-    # Pass 1 asked both questions for every sentence but the first, each naming its sentences.
+    # Pass 1 asked one question for every sentence but the first, each naming its sentence.
     q1 = [q for c in calls if c["stage"] == "seg_pass1" for q in c["questions"]]
-    assert len(q1) == 2 * 59
+    assert len(q1) == 59
     assert all(re.search(r"P\d+\.S\d+", q.text) for q in q1)
     # Draft cuts at the four changes; the flashback (P0010) resumes into its scene (P0007).
     rows = seg.segment_rows(run, seg.Sentences.of(numbered))
@@ -102,7 +113,8 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
         ("P0010.S1", "P0010.S5", True),
     ]
     assert rows[3]["parent_id"] == rows[2]["id"]
-    assert run.tree.events[-1]["op"] == "resume"
+    assert run.ends == {3: 4}  # the flashback (C4) ends where C5 starts
+    assert [e["op"] for e in run.tree.events] == ["end", "resume"]
     data = seg.run_json(run, seg.Sentences.of(numbered))
     assert len(data["pass1"]["change"]) == 60 and data["pass1"]["change"][0] == {}
     assert data["pass2"][0]["events"] == []
@@ -110,26 +122,58 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
     assert "Line 1" not in str({k: v for k, v in data.items() if k != "sentences"})  # no book text stored
 
 
-def test_pass2_joins_a_wrong_cut_and_splits_a_missed_one(monkeypatch):
+def test_pass2_joins_a_wrong_cut_and_asks_again_only_around_it(monkeypatch):
+    # Drafts: D1 P0001-P0003, D2 P0004-P0006, D3 P0007-P0009, D4 P0010, D5 P0011-P0012.
     def answer2(q, shared):
-        if q.key.startswith("c"):
-            cur = re.search(r"sentence (P\d+\.S\d+) continue", q.text).group(1)
-            if cur == "P0004.S1":
-                return fakes.choice(q, "place", 0.9)  # wrong: the same scene goes on
-            if cur == "P0009.S1":
-                return fakes.choice(q, "time", 0.25, second="same", p2=0.7)  # missed by pass 1 (0.30 < threshold)
-            return fakes.choice(q, "same", 0.95)
-        if q.key.startswith("j"):
-            return 0.9 if "D1 and draft D2" in q.text else 0.1
-        if q.key.startswith("s"):
-            return 0.9 if "D1 " in q.text and shared.count("=== Draft") <= 3 and "P0001.S1" in shared else 0.1
+        if q.key.startswith("j"):  # only the first D1 + D2 is one context
+            return 0.9 if "D1 and draft D2" in q.text and "D1 (sentences P0001.S1 to P0003.S5)" in shared else 0.1
         return answer(q, shared)
 
-    fakes.install(monkeypatch, answer2)
-    numbered = book(12, 5)
-    run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
-    ops = [e["op"] for r in run.pass2 for e in r["events"]]
-    assert "join" in ops
+    calls = fakes.install(monkeypatch, answer2)
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    rounds = [[q.key for q in c["questions"]] for c in calls if c["stage"] == "seg_pass2"]
+    assert sorted(k for r in rounds[:-1] for k in r) == ["j0", "j1", "j2", "j3"]  # round 1: every pair
+    assert rounds[-1] == ["j0"]  # round 2: only the merged draft and its neighbour
+    last = [c["input"] for c in calls if c["stage"] == "seg_pass2"][-1]
+    assert "P0010.S1" not in last  # drafts away from the join are not shown again
+    assert [sum(e["op"] == "join" for e in r["events"]) for r in run.pass2] == [1, 0]
+    assert run.contexts[0] == (0, 29)
+    assert run.splits == []  # nothing is over max_context_words, so no split question
+
+
+def test_pass1_and_pass2_carry_the_rule_and_a_one_line_anchor(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    words = seg._words("narrative_fiction")
+    for c in calls:
+        if c["stage"] in ("seg_pass1", "seg_pass2"):
+            assert c["input"].count(words.rules) == 1
+            assert all(words.anchor in q.text for q in c["questions"])
+    q1 = [q for c in calls if c["stage"] == "seg_pass1" for q in c["questions"]]
+    assert all(q.key.startswith("c") for q in q1)  # no voice questions in pass 1
+    assert all(desc == "" for q in q1 for desc in q.options.values())  # no option descriptions
+    q3 = [q.key[0] for c in calls if c["stage"] == "seg_pass3" for q in c["questions"]]
+    assert q3.count("v") == 4  # one voice question per context start (5 contexts)
+
+
+def test_split_check_only_for_oversized_drafts(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    cfg = config.load_config().model_copy(deep=True)
+    cfg.segmenter_settings.max_context_words = 120  # D1 to D3 have 135 words, D4 and D5 fewer
+    monkeypatch.setattr(seg, "load_config", lambda: cfg)
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    split_keys = sorted(q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"] if q.key.startswith("s"))
+    assert split_keys == ["s0", "s1", "s2"]
+    assert len(run.splits) == 1 and run.splits[0]["events"] == []
+
+
+def test_passage_end_question_offers_the_next_contexts_and_later(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    ends = [q for c in calls if c["stage"] == "seg_pass3" for q in c["questions"] if q.key.startswith("e")]
+    assert len(ends) == 1 and "Context C4" in ends[0].text
+    assert sorted(ends[0].options) == ["C5", "later"]  # only one context follows the flashback
+    assert "P0011.S1" in ends[0].options["C5"] and ends[0].catch_all == "later"
 
 
 def test_blocked_window_is_recorded_and_the_rest_continues(monkeypatch):
