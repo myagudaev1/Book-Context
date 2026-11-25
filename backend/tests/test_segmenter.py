@@ -23,6 +23,7 @@ def toy_config(**settings):
     cfg = config.load_config().model_copy(deep=True)
     for shape in cfg.segmenter_settings.dp.values():
         shape.preferred_words = TOY_WORDS
+        shape.cut_price = 0  # the toy cases are written for no cut price
     for key, value in settings.items():
         setattr(cfg.segmenter_settings, key, value)
     return cfg

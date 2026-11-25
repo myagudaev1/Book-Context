@@ -51,10 +51,10 @@ segmenter_settings:
   # Pass 2 is dynamic programming over the pass-1 probabilities (dp_segmenter.py):
   # score = sum log p at cuts + sum log(1 - p) elsewhere
   #       - (ln words - ln preferred_words)^2 / (2 sigma^2) per context - cut_price per cut.
-  # Provisional values, to be set from the offline grid.
+  # From the stage 1 offline grid (best pooled F1 against demo-v1 boundaries).
   dp:
-    fiction:     {cut_price: 0, preferred_words: 450, sigma: 0.8}
-    expository:  {cut_price: 0, preferred_words: 350, sigma: 0.8}
+    fiction:     {cut_price: 1, preferred_words: 600, sigma: 0.8}
+    expository:  {cut_price: 1, preferred_words: 300, sigma: 0.8}
   thresholds:
     candidate: 0.3           # pass 1: probability of a change that proposes a cut
     protect: 0.9             # an embedded start or end (pass 1) or a sentence-level passage end this sure is a forced cut
