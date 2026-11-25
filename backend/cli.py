@@ -7,6 +7,15 @@
     python -m backend.cli revalidate
     python -m backend.cli stats
     python -m backend.cli compare <file> [<file> ...] [--stability RUN1.json RUN2.json]...
+    python -m backend.cli segment <file> [--no-cache]
+    python -m backend.cli label-sheet <file>
+    python -m backend.cli label-import <file>
+
+`segment` runs only the decision segmenter (engine gemini_hybrid, segmenter
+decision) and writes backend/cache/<id>_<hash>_contexts.json with every
+probability it asked for; it prints counts, cost and time, never book text.
+`label-sheet` writes reports/labels/<book>_sheet.md for hand-marking context
+starts; `label-import` reads the marks into reports/labels/<book>.json.
 
 `ingest`, `extract`, `run`, `revalidate` and `stats` take `--engine claude|gemini_hybrid`
 to override `engine` from config.yaml; `run --no-cache` analyses again (hybrid
@@ -47,7 +56,7 @@ from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.config import active_engine, prompts_hash, use_engine
+from backend.config import active_engine, prompts_hash, use_engine, use_segmenter
 from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
@@ -92,13 +101,29 @@ def main(argv: list[str] | None = None) -> int:
         "--stability", type=Path, nargs=2, metavar=("RUN1", "RUN2"), action="append", default=None,
         help="two saved book.json files of the same book and engine, for run-to-run agreement (repeatable)",
     )
+    seg = commands.add_parser("segment", help="run the decision segmenter only and print its summary")
+    seg.add_argument("file", type=Path)
+    seg.add_argument("--no-cache", action="store_true", help="ask again even if a stored run exists")
+    sheet = commands.add_parser("label-sheet", help="write a sheet for hand-marking context starts")
+    sheet.add_argument("file", type=Path)
+    imp = commands.add_parser("label-import", help="read hand-marked context starts from the sheet")
+    imp.add_argument("file", type=Path)
+    for command in (ingest, extract, run, revalidate, stats):
+        command.add_argument(
+            "--segmenter", choices=["haiku", "decision"], default=None,
+            help="override `segmenter` from config.yaml (engine gemini_hybrid only)",
+        )
     for command in (ingest, extract, run, revalidate, stats):
         command.add_argument(
             "--engine", choices=["claude", "gemini_hybrid"], default=None,
             help="override `engine` from config.yaml for this run",
         )
     args = parser.parse_args(argv)
-    with use_engine(getattr(args, "engine", None)):
+    engine = getattr(args, "engine", None)
+    segmenter = getattr(args, "segmenter", None)
+    if args.command == "segment":
+        engine, segmenter = "gemini_hybrid", "decision"
+    with use_engine(engine), use_segmenter(segmenter):
         return _dispatch(args)
 
 
@@ -114,6 +139,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _revalidate()
         elif args.command == "stats":
             return _stats()
+        elif args.command == "segment":
+            asyncio.run(_segment(args.file, force=args.no_cache))
+        elif args.command == "label-sheet":
+            return _label_sheet(args.file)
+        elif args.command == "label-import":
+            return _label_import(args.file)
         elif args.command == "compare":
             return _compare(args.files, args.stability)
         else:
@@ -342,6 +373,106 @@ def _stats() -> int:
     out.write_text(metrics_markdown(books), encoding="utf-8")
     print(f"metrics:      {out.relative_to(ROOT)}   ({len(books)} book(s))")
     return 0
+
+
+LABELS_DIR = REPORTS_DIR / "labels"
+NUMBERING_HASH = "34642109"  # label sheets use the demo-v1 sentence numbering, which never changes
+
+
+def _book_slug(path: Path) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", path.stem.lower()).strip("_")[:60]
+
+
+def _numbering(sha: str) -> tuple[str, dict]:
+    path = CACHE_DIR / f"{sha}_{NUMBERING_HASH}_sentences.json"
+    if not path.exists():
+        raise PipelineError(f"No demo-v1 sentence numbering for this book ({path.name}).")
+    return path.name, json.loads(path.read_text(encoding="utf-8"))
+
+
+def _label_sheet(path: Path) -> int:
+    from backend import labels
+
+    sha = file_sha256(path)
+    numbering, sentences = _numbering(sha)
+    cached = CACHE_DIR / f"{sha}_{NUMBERING_HASH}.json"
+    title = Book.model_validate_json(cached.read_text(encoding="utf-8")).meta.title if cached.exists() else path.stem
+    out = LABELS_DIR / f"{_book_slug(path)}_sheet.md"
+    if out.exists():
+        print(f"exists:       {out.relative_to(ROOT)} (not overwritten: it may hold your marks)")
+        return 1
+    labels.write_sheet(out, title, sha, numbering, sentences)
+    print(f"sheet:        {out.relative_to(ROOT)}   ({len(sentences):,} sentences)")
+    return 0
+
+
+def _label_import(path: Path) -> int:
+    from backend import labels
+
+    sha = file_sha256(path)
+    numbering, sentences = _numbering(sha)
+    sheet = LABELS_DIR / f"{_book_slug(path)}_sheet.md"
+    if not sheet.exists():
+        raise PipelineError(f"No label sheet at {sheet.relative_to(ROOT)}; run label-sheet first.")
+    try:
+        gold = labels.read_sheet(sheet, list(sentences))
+    except ValueError as err:
+        raise PipelineError(str(err)) from err
+    if gold["sha"] != sha:
+        raise PipelineError("The sheet was written for a different book file.")
+    gold["book"] = path.name
+    out = LABELS_DIR / f"{_book_slug(path)}.json"
+    out.write_text(json.dumps(gold, indent=1), encoding="utf-8")
+    print(f"labels:       {out.relative_to(ROOT)}   starts {len(gold['starts'])}, "
+          f"embedded begins {len(gold['embed_begin'])}, ends {len(gold['embed_end'])}")
+    return 0
+
+
+def contexts_path(sha: str) -> Path:
+    return CACHE_DIR / f"{sha}_{prompts_hash()}_contexts.json"
+
+
+async def _segment(path: Path, force: bool) -> None:
+    """The decision segmenter on one book; prints a summary without book text."""
+    from backend import llm
+    from backend.pipeline import segmenter as seg
+
+    out = contexts_path(file_sha256(path))
+    if out.exists() and not force:
+        data = json.loads(out.read_text(encoding="utf-8"))
+        print(f"stored run:   {out.relative_to(ROOT)} (use --no-cache to ask again)")
+    else:
+        started = time.perf_counter()
+        result, profile, book, _ = await _prepare(path, use_llm=True)
+        with llm.track_usage():
+            run = await seg.segment(book, result.title, profile.profile)
+        data = seg.run_json(run, seg.Sentences.of(book))
+        data["profile"] = profile.profile
+        data["seconds_total"] = round(time.perf_counter() - started, 1)
+        write_atomic(out, json.dumps(data))
+        print(f"written:      {out.relative_to(ROOT)}")
+    print_segment_summary(data)
+
+
+def print_segment_summary(data: dict) -> None:
+    rows = data["segments"]
+    words = sorted(r["words"] for r in rows)
+    nested = sum(1 for r in rows if r["parent_id"])
+    print(f"segments:     {len(rows)}   nested: {nested}   frames: {len(data['tree']['frames'])}   "
+          f"in frames: {sum(1 for r in rows if r['frame'])}")
+    if words:
+        print(f"words:        min {words[0]}   median {words[len(words) // 2]}   max {words[-1]}   "
+              f"total {sum(words):,}")
+    ops = Counter(e["op"] for round_ in data["pass2"] for e in round_["events"])
+    print(f"pass 2:       {len(data['pass2'])} round(s); drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
+          f"joins {ops['join']}, splits {ops['split']}; small merges {len(data['merge_small'])}")
+    for name, s in data["stats"].items():
+        print(f"{name}:        {s['calls']} call(s), {s['questions']:,} questions, {s['tokens']:,} tokens, "
+              f"${s['cost_usd']:.4f}, {s['seconds']:.1f}s")
+    if data["tree"]["warnings"]:
+        print(f"warnings:     {len(data['tree']['warnings'])}: " + "; ".join(data["tree"]["warnings"][:5]))
+    if data.get("blocked_windows"):
+        print(f"blocked:      windows {data['blocked_windows']}")
 
 
 def _compare(files: list[Path], stability: list[list[Path]] | None) -> int:

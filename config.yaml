@@ -32,6 +32,26 @@ hybrid_concurrency: 32
 # Extraction time is set by the slowest chunk, and a chunk half the size takes
 # about half as long, so smaller chunks, all in parallel, finish sooner.
 hybrid_chunk_tokens: 4000
+# Who splits the book into contexts with engine gemini_hybrid (Phase B):
+# haiku    = extract_v4 decides boundaries and nesting (the Phase A behaviour);
+# decision = Gemini Decision answers closed questions about where contexts may
+#            change, code builds the contexts, Haiku only writes their words.
+segmenter: haiku
+segmenter_settings:
+  window_tokens: 6000        # text each pass-1 window owns
+  context_tokens: 300        # read-only text shown before and after each window
+  group_tokens: 6000         # text per pass-2 and pass-3 call
+  pass2_rounds: 2
+  min_context_words: 60      # smaller contexts merge into a neighbour (embedded passages excepted)
+  max_context_words: 2500    # larger contexts go back to pass 2 as a split check
+  thresholds:
+    candidate: 0.3           # pass 1: probability of a change that proposes a cut
+    join: 0.5                # pass 2: two drafts are one context
+    split: 0.5               # pass 2: a draft holds more than one context
+    voice: 0.5               # pass 1: a different narrator begins
+    returns: 0.3             # pass 3: ask which earlier context a passage returns to
+  prompt_versions:           # used and hashed only with segmenter decision
+    decision_contexts: v1
 decision:
   model: gemini-decision-1
   usd_per_million_input_tokens: 0.10   # output is free (no generated tokens)

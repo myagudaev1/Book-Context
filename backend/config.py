@@ -23,6 +23,20 @@ class Models(BaseModel):
 
 
 Engine = Literal["claude", "gemini_hybrid"]
+Segmenter = Literal["haiku", "decision"]
+
+
+class SegmenterConfig(BaseModel):
+    """Settings of the decision segmenter (engine gemini_hybrid, segmenter decision)."""
+
+    window_tokens: int = 6000  # text each pass-1 window owns
+    context_tokens: int = 300  # read-only text shown before and after a window
+    group_tokens: int = 6000  # text per pass-2 / pass-3 call
+    pass2_rounds: int = 2
+    min_context_words: int = 60
+    max_context_words: int = 2500
+    thresholds: dict[str, float] = {"candidate": 0.3, "join": 0.5, "split": 0.5, "voice": 0.5, "returns": 0.3}
+    prompt_versions: dict[str, str] = {}  # extra prompts, used and hashed only with segmenter decision
 
 
 class DecisionConfig(BaseModel):
@@ -43,6 +57,8 @@ class Config(BaseModel):
     chunk_tokens: int = 8000
     prompt_versions: dict[str, str]  # prompt name -> version, e.g. {"extract": "v1"}
     engine: Engine = "claude"
+    segmenter: Segmenter = "haiku"  # engine gemini_hybrid only: who splits the book into contexts
+    segmenter_settings: SegmenterConfig = SegmenterConfig()
     # Parallel Claude calls with engine gemini_hybrid (extraction, "why", label
     # fallback). `concurrency` above stays the value for engine claude.
     hybrid_concurrency: int = 16
@@ -59,10 +75,28 @@ def load_config() -> Config:
 
 
 _engine_override: contextvars.ContextVar[Engine | None] = contextvars.ContextVar("engine", default=None)
+_segmenter_override: contextvars.ContextVar[Segmenter | None] = contextvars.ContextVar("segmenter", default=None)
 
 
 def active_engine() -> Engine:
     return _engine_override.get() or load_config().engine
+
+
+def active_segmenter() -> Segmenter:
+    """Who splits the book into contexts. Always `haiku` with engine claude
+    (the claude engine has its own extraction and never asks)."""
+    if active_engine() != "gemini_hybrid":
+        return "haiku"
+    return _segmenter_override.get() or load_config().segmenter
+
+
+@contextmanager
+def use_segmenter(segmenter: Segmenter | None) -> Iterator[None]:
+    token = _segmenter_override.set(segmenter)
+    try:
+        yield
+    finally:
+        _segmenter_override.reset(token)
 
 
 @contextmanager
@@ -91,7 +125,10 @@ def active_prompt_versions(engine: Engine | None = None) -> dict[str, str]:
     engine = active_engine() if engine is None else engine
     if engine == "claude":
         return dict(cfg.prompt_versions)
-    return {**cfg.prompt_versions, **cfg.hybrid_prompt_versions}
+    versions = {**cfg.prompt_versions, **cfg.hybrid_prompt_versions}
+    if active_segmenter() == "decision":
+        versions.update(cfg.segmenter_settings.prompt_versions)
+    return versions
 
 
 def prompts_hash(versions: dict[str, str] | None = None, engine: Engine | None = None) -> str:
@@ -107,6 +144,8 @@ def prompts_hash(versions: dict[str, str] | None = None, engine: Engine | None =
     joined = ";".join(f"{name}={version}" for name, version in sorted(versions.items()))
     if engine == "gemini_hybrid":
         joined = "engine=gemini_hybrid;" + joined
+        if active_segmenter() == "decision":  # segmenter haiku keeps the Phase A hash
+            joined = "segmenter=decision;" + joined
     return hashlib.sha256(joined.encode()).hexdigest()[:8]
 
 

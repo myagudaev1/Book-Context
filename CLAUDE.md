@@ -125,6 +125,16 @@ upload -> ingest (Decision: front matter) -> profile (Decision) -> number senten
 
 Fallbacks: a Decision safety block (HTTP 400 with a safety code, raised as `DecisionBlocked`) or a failed Decision stage falls back to the Claude path of that stage (per segment: Haiku with `label_segment_v1`). Fallbacks are counted in `stats`.
 
+### 3.2 Segmenter `decision` (Phase B, engine `gemini_hybrid` only)
+
+`segmenter: haiku | decision` in `config.yaml` (default `haiku`, the Phase A behaviour). With `decision`, Gemini Decision finds the contexts and Haiku only writes their words:
+
+1. **Pass 1**, windows of about 6,000 tokens that each own a block of sentences and show about 300 tokens on both sides: per sentence, "does a new context start here, and what changes" (`same`, `place`, `time`, `people`, `action`, `embed_start`, `embed_end`) and "is this a different narrator". Candidates above `thresholds.candidate` become draft cuts.
+2. **Pass 2**, groups of drafts: "are these two drafts one context" (join) and "does this draft hold more than one" (split at its strongest pass-1 candidate), at most two rounds. Then drafts under `min_context_words` merge into their likelier neighbour, except embedded passages.
+3. **Pass 3**, groups of final contexts: `continues`, `inside` or `returns`, and the kind; then, for likely returns, which earlier context the text returns to.
+
+`backend/pipeline/context_builder.py` (pure functions) builds the tree: an embedded passage by the same narrator, or one short passage by another that the text returns from right after (a letter read in a scene), is a real child; a told story that runs on is a narrative frame one level deeper; a return either resumes the interrupted context or closes frames back to their anchor. The maximum depth of 3 counts frames and is enforced in the builder (a deeper level becomes a sibling and a warning). Every probability is stored in `backend/cache/{sha}_{hash}_contexts.json`. The prompts hash changes only with `segmenter: decision`. Hand labels for evaluation: `label-sheet` and `label-import` (reports/labels/, git-ignored).
+
 Rules for Decision questions: questions cannot see each other and the model never sees the question keys, so every question text is self-contained (it names the segment or character). A choice always spreads probability over its options, so every choice either has a catch-all option (`other`) or is marked exhaustive in the prompt file.
 
 ## 4. Models and config
@@ -285,7 +295,8 @@ Labels follow the profile table in 2.6. Empty and error states: DRM error, unsup
 backend/
   ingest/        epub.py, txt.py, chapters.py, cleanup.py
   pipeline/      profile.py, sentences.py, chunk.py, extract.py, validate.py, merge.py, storylines.py, trailer.py, run.py,
-                 decisions.py (builds Decision questions from prompt files), label.py (per-segment labels, gemini_hybrid)
+                 decisions.py (builds Decision questions from prompt files), label.py (per-segment labels, gemini_hybrid),
+                 segmenter.py + context_builder.py (segmenter decision)
   prompts/       front_matter_v1.md, profile_v1.md, extract_v1.md, merge_v1.md, storylines_v1.md, trailer_v1.md,
                  gemini_hybrid only: extract_v4.md, reader_why_v1.md, label_segment_v1.md, describe_characters_v1.md,
                  storylines_names_v1.md, decision_front_matter_v1.md, decision_profile_v1.md, decision_segment_v1.md,
@@ -296,6 +307,7 @@ backend/
   api.py         FastAPI app
   cli.py         command line entry points (`--engine` overrides config; `compare` writes reports/engine_comparison.md)
   compare.py     engine comparison and run-to-run agreement, from cached results only
+  labels.py      hand-labelled context boundaries and boundary metrics (P/R/F1, Pk, WindowDiff)
   cache/
   tests/
 frontend/
