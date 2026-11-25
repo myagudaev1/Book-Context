@@ -1,0 +1,371 @@
+"""Per-segment labels with the Decisions API (engine gemini_hybrid, spec section 3.1).
+
+Runs between the two halves of validation: after the per-chunk checks and
+chunk-border joins, before sibling merging and frame building. One Decision
+call per segment, all in parallel, fills in everything the slim extraction
+left as a placeholder: emotional level, reader feeling, narrative mode, kind,
+time frame, each character's presence / role / emotion, and the evidence
+sentence. A segment whose call is blocked or fails gets one Haiku call
+(`label_segment_v1`) instead. The reader-feeling "why" sentence stays
+generative: one Haiku call per 25 segments (`reader_why_v1`).
+"""
+
+import asyncio
+from typing import Callable, Literal, get_args
+
+from pydantic import BaseModel, Field
+
+from backend import llm
+from backend.config import decision_templates, load_config, render_prompt, threshold
+from backend.pipeline.decisions import build_question
+from backend.pipeline.validate import Index
+from backend.schemas import (
+    CharacterRole,
+    DecisionAnswer,
+    DecisionQuestion,
+    Emotion,
+    EmotionalLevel,
+    NarrativeMode,
+    ProfileName,
+    ReaderFeeling,
+    Segment,
+    SegmentCharacter,
+    SegmentDecision,
+    SegmentKind,
+    Sentence,
+    TimeFrame,
+)
+
+PROMPT = "decision_segment"
+MAX_QUOTE_WORDS = 19  # evidence quotes stay under 20 words
+MAX_EVIDENCE_OPTIONS = 255  # API limit on choice options
+EVIDENCE_SAMPLE = 200  # options kept when a segment has more sentences than the limit
+MIN_EVIDENCE_WORDS = 5
+WHY_BATCH = 25
+ABSENT = "absent"
+NO_EMOTION = "no_clear_emotion"
+EMOTIONS: tuple[str, ...] = get_args(Emotion)
+CONFIDENCE_FIELDS = ("dominant_emotion", "reader_feeling", "narrative_mode", "kind", "time_frame")
+
+Progress = Callable[[int, int], None]  # (segments done, segments total)
+
+
+class LabelStats(BaseModel):
+    labelled: int = 0  # by the Decisions API
+    fallbacks: int = 0  # by the Haiku fallback
+    unlabelled: int = 0  # both failed: placeholders kept
+    why_failed: int = 0  # segments whose "why" batch failed
+
+
+# ---------- questions ----------
+
+
+def segment_input(book_title: str, segment: Segment, sentences: list[Sentence]) -> str:
+    lines = "\n".join(f"[{s.id}] {s.text}" for s in sentences)
+    return (
+        f"Book title: {book_title}\nPassage title: {segment.title}\n\n"
+        f"The passage, each sentence prefixed with its ID in brackets:\n{lines}"
+    )
+
+
+def describe(character: SegmentCharacter) -> str:
+    """How a question names a character, so it stands on its own."""
+    if character.type == "narrator" and character.name.strip().lower() in ("narrator", "the narrator"):
+        return 'the unnamed first-person narrator of the passage (the "I" who tells it)'
+    kind = {
+        "narrator": "the narrator",
+        "group": "the group",
+        "animal": "the animal",
+        "persona": "the figure",
+        "author": "the author",
+    }.get(character.type, "the person")
+    aliases = [a for a in character.aliases_seen if a.strip() and a.strip().lower() != character.name.lower()][:4]
+    also = f" (also called {', '.join(repr(a) for a in aliases)})" if aliases else ""
+    return f"{kind} called '{character.name}'{also}"
+
+
+def evidence_options(sentences: list[Sentence]) -> dict[str, str]:
+    """Sentence ID -> sentence text. Over the option limit: drop sentences
+    under 5 words, then sample evenly down to 200."""
+    if len(sentences) > MAX_EVIDENCE_OPTIONS:
+        longer = [s for s in sentences if len(s.text.split()) >= MIN_EVIDENCE_WORDS]
+        sentences = longer if len(longer) >= 2 else sentences
+        if len(sentences) > EVIDENCE_SAMPLE:
+            step = len(sentences) / EVIDENCE_SAMPLE
+            sentences = [sentences[int(i * step)] for i in range(EVIDENCE_SAMPLE)]
+    return {s.id: s.text for s in sentences}
+
+
+def segment_questions(segment: Segment, sentences: list[Sentence], profile: ProfileName) -> list[DecisionQuestion]:
+    templates = decision_templates(PROMPT)
+    emotions = {str(k): str(v) for k, v in templates["emotions"].items()}
+    kinds = list(templates["kinds_by_profile"][profile])
+    title = segment.title
+    intensity = "intensity_expository" if profile == "expository" else "intensity_fiction"
+    questions = [
+        build_question(PROMPT, intensity, "intensity", title=title),
+        build_question(PROMPT, "valence", "valence", title=title),
+        build_question(PROMPT, "dominant_emotion", "dominant_emotion", options=emotions, title=title),
+        build_question(PROMPT, "reader_feeling", "reader_feeling", options=emotions, title=title),
+        build_question(PROMPT, "narrative_mode", "narrative_mode", title=title),
+        build_question(PROMPT, "kind", "kind", only=kinds, title=title),
+        build_question(PROMPT, "time_frame", "time_frame", title=title),
+    ]
+    for n, character in enumerate(segment.characters):
+        who = describe(character)
+        questions += [
+            build_question(PROMPT, "presence", f"c{n}_presence", who=who, title=title),
+            build_question(PROMPT, "role", f"c{n}_role", who=who, title=title),
+            build_question(PROMPT, "character_emotion", f"c{n}_emotion", options=emotions, who=who, title=title),
+        ]
+    options = evidence_options(sentences)
+    if len(options) >= 2:  # a choice needs two options; one sentence is its own evidence
+        questions.append(build_question(PROMPT, "evidence", "evidence", options=options, title=title))
+    return questions
+
+
+# ---------- answers -> labels ----------
+
+
+def quote_from(text: str) -> str:
+    """The sentence, or its first 19 words if it is longer."""
+    words = text.split()
+    return text.strip() if len(words) <= MAX_QUOTE_WORDS else " ".join(words[:MAX_QUOTE_WORDS])
+
+
+def apply_answers(segment: Segment, sentences: list[Sentence], answers: dict[str, DecisionAnswer]) -> Segment:
+    """The rules of the label table: round scores, argmax choices, second
+    reader feeling above the threshold, drop absent characters."""
+    intensity, valence = answers["intensity"], answers["valence"]
+    reader = answers["reader_feeling"].ranked()
+    second_name, second_p = reader[1]
+    characters = []
+    for n, character in enumerate(segment.characters):
+        presence = answers[f"c{n}_presence"].top
+        if presence == ABSENT:
+            continue
+        emotion = answers[f"c{n}_emotion"].top
+        characters.append(
+            character.model_copy(
+                update={
+                    "presence": presence,
+                    "role": answers[f"c{n}_role"].top,
+                    "emotion": emotion if presence in ("on_scene", "remote") and emotion != NO_EMOTION else None,
+                }
+            )
+        )
+    by_id = {s.id: s.text for s in sentences}
+    evidence = answers.get("evidence")
+    chosen = by_id[evidence.top] if evidence else sentences[0].text
+    decision = SegmentDecision(
+        source="decision",
+        intensity=round(intensity.top_probability, 3),
+        intensity_score=round(intensity.score + 1, 3),
+        valence=round(valence.top_probability, 3),
+        valence_score=round(valence.score - 5, 3),
+        dominant_emotion=round(answers["dominant_emotion"].top_probability, 3),
+        reader_feeling=round(reader[0][1], 3),
+        reader_feeling_second=round(second_p, 3),
+        narrative_mode=round(answers["narrative_mode"].top_probability, 3),
+        kind=round(answers["kind"].top_probability, 3),
+        time_frame=round(answers["time_frame"].top_probability, 3),
+        evidence=round(evidence.top_probability, 3) if evidence else 1.0,
+    )
+    return segment.model_copy(
+        update={
+            "narrative_mode": answers["narrative_mode"].top,
+            "kind": answers["kind"].top,
+            "time_frame": answers["time_frame"].top,
+            "characters": characters,
+            "emotional_level": EmotionalLevel(
+                intensity=min(10, max(1, round(intensity.score) + 1)),
+                valence=min(5, max(-5, round(valence.score) - 5)),
+                dominant_emotion=answers["dominant_emotion"].top,
+            ),
+            "reader_feeling": ReaderFeeling(
+                primary=reader[0][0],
+                secondary=second_name if second_p > threshold("secondary") else None,
+                why="",
+            ),
+            "evidence_quote": quote_from(chosen),
+            "quote_found": True,  # the quote is a sentence of the segment
+            "confidence": round(sum(getattr(decision, f) for f in CONFIDENCE_FIELDS) / len(CONFIDENCE_FIELDS), 2),
+            "decision": decision,
+        }
+    )
+
+
+# ---------- Haiku fallback ----------
+
+
+class FallbackCharacter(BaseModel):
+    name: str
+    presence: Literal["on_scene", "mentioned", "remote", "absent"]
+    role: CharacterRole = "supporting"
+    emotion: Emotion | None = None
+
+
+class FallbackLabels(BaseModel):
+    """Reply of `label_segment_v1`: the same fields as the Decision questions."""
+
+    narrative_mode: NarrativeMode
+    kind: SegmentKind
+    time_frame: TimeFrame
+    intensity: int = Field(ge=1, le=10)
+    valence: int = Field(ge=-5, le=5)
+    dominant_emotion: Emotion
+    reader_primary: Emotion
+    reader_secondary: Emotion | None = None
+    characters: list[FallbackCharacter] = []
+    evidence_sentence_id: str
+
+
+FALLBACK_ANCHORS = {
+    "fiction": "1 = routine, flat, informational. 3 = mild feeling. 5 = clear emotional charge. 7 = strong. 10 = extreme.",
+    "expository": "1 = neutral definition or instruction. 5 = a vivid personal story or a strong opinion. "
+    "10 = a personal crisis or a provocative core claim.",
+}
+
+
+async def label_with_haiku(
+    book_title: str, segment: Segment, sentences: list[Sentence], profile: ProfileName
+) -> Segment:
+    kinds = list(decision_templates(PROMPT)["kinds_by_profile"][profile])
+    messages = render_prompt(
+        "label_segment",
+        kinds=", ".join(f"`{k}`" for k in kinds),
+        anchors=FALLBACK_ANCHORS["expository" if profile == "expository" else "fiction"],
+        book_title=book_title,
+        title=segment.title,
+        characters=", ".join(c.name for c in segment.characters) or "(none)",
+        text="\n".join(f"[{s.id}] {s.text}" for s in sentences),
+    )
+    labels = await llm.call("label", "cheap", messages, FallbackLabels)
+    found = {c.name.strip().lower(): c for c in labels.characters}
+    characters = []
+    for character in segment.characters:
+        label = found.get(character.name.strip().lower())
+        if label is None:
+            characters.append(character.model_copy(update={"presence": "mentioned"}))
+        elif label.presence != ABSENT:
+            emotion = label.emotion if label.presence in ("on_scene", "remote") else None
+            characters.append(
+                character.model_copy(update={"presence": label.presence, "role": label.role, "emotion": emotion})
+            )
+    by_id = {s.id: s.text for s in sentences}
+    secondary = labels.reader_secondary if labels.reader_secondary != labels.reader_primary else None
+    return segment.model_copy(
+        update={
+            "narrative_mode": labels.narrative_mode,
+            "kind": labels.kind if labels.kind in kinds else kinds[0],
+            "time_frame": labels.time_frame,
+            "characters": characters,
+            "emotional_level": EmotionalLevel(
+                intensity=labels.intensity, valence=labels.valence, dominant_emotion=labels.dominant_emotion
+            ),
+            "reader_feeling": ReaderFeeling(primary=labels.reader_primary, secondary=secondary, why=""),
+            "evidence_quote": quote_from(by_id.get(labels.evidence_sentence_id, sentences[0].text)),
+            "quote_found": True,
+            "confidence": 0.6,
+            "decision": SegmentDecision(source="haiku_fallback"),
+        }
+    )
+
+
+# ---------- the stage ----------
+
+
+async def label_segments(
+    index: Index,
+    segments: list[Segment],
+    profile: ProfileName,
+    book_title: str,
+    on_progress: Progress | None = None,
+) -> tuple[list[Segment], LabelStats]:
+    """Label every segment, in parallel. Never raises for a single segment."""
+    stats = LabelStats()
+    haiku = asyncio.Semaphore(load_config().concurrency)
+    done = 0
+
+    async def one(segment: Segment) -> Segment:
+        nonlocal done
+        sentences = index.sentences[index.position[segment.start] : index.position[segment.end] + 1]
+        try:
+            try:
+                result = await llm.decide(
+                    "label",
+                    segment_input(book_title, segment, sentences),
+                    segment_questions(segment, sentences, profile),
+                )
+                stats.labelled += 1
+                return apply_answers(segment, sentences, result.answers)
+            except llm.LLMError:  # DecisionBlocked or an API failure: one Haiku call instead
+                llm.note_fallback("label")
+                try:
+                    async with haiku:
+                        labelled = await label_with_haiku(book_title, segment, sentences, profile)
+                    stats.fallbacks += 1
+                    return labelled
+                except llm.LLMError:
+                    stats.unlabelled += 1
+                    return segment.model_copy(
+                        update={"confidence": 0.1, "decision": SegmentDecision(source="unlabelled")}
+                    )
+        finally:
+            done += 1
+            if on_progress:
+                on_progress(done, len(segments))
+
+    labelled = await asyncio.gather(*(one(segment) for segment in segments))
+    return list(labelled), stats
+
+
+# ---------- the "why" sentence ----------
+
+
+class WhyItem(BaseModel):
+    id: str
+    why: str = Field(max_length=300)
+
+
+class WhyReply(BaseModel):
+    items: list[WhyItem]
+
+
+def default_why(segment: Segment) -> str:
+    return f"The passage leaves the reader with a sense of {segment.reader_feeling.primary}."
+
+
+async def add_whys(
+    segments: list[Segment], book_title: str, profile: ProfileName, stats: LabelStats | None = None
+) -> list[Segment]:
+    """One Haiku call per 25 segments writes each reader feeling's `why`."""
+    semaphore = asyncio.Semaphore(load_config().concurrency)
+    batches = [segments[i : i + WHY_BATCH] for i in range(0, len(segments), WHY_BATCH)]
+
+    async def one(batch: list[Segment]) -> dict[str, str]:
+        passages = "\n".join(
+            f"- id: {s.id} | title: {s.title} | summary: {s.summary} | quote: \"{s.evidence_quote}\" | "
+            f"reader feels: {s.reader_feeling.primary}"
+            + (f" (also {s.reader_feeling.secondary})" if s.reader_feeling.secondary else "")
+            for s in batch
+        )
+        messages = render_prompt("reader_why", book_title=book_title, profile=profile, passages=passages)
+        try:
+            async with semaphore:
+                reply = await llm.call("why", "cheap", messages, WhyReply)
+        except llm.LLMError:
+            if stats is not None:
+                stats.why_failed += len(batch)
+            return {}
+        return {item.id: " ".join(item.why.split()) for item in reply.items if item.why.strip()}
+
+    whys: dict[str, str] = {}
+    for result in await asyncio.gather(*(one(batch) for batch in batches)):
+        whys.update(result)
+    return [
+        s.model_copy(
+            update={"reader_feeling": s.reader_feeling.model_copy(update={"why": whys.get(s.id) or default_why(s)})}
+        )
+        for s in segments
+    ]

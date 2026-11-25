@@ -1,0 +1,216 @@
+"""Step A3: per-segment labels with the Decisions API (mocked)."""
+
+import asyncio
+
+import pytest
+
+from backend import llm
+from backend.config import use_engine
+from backend.pipeline import label
+from backend.pipeline.label import (
+    FallbackLabels,
+    WhyReply,
+    add_whys,
+    apply_answers,
+    evidence_options,
+    label_segments,
+    quote_from,
+    segment_questions,
+)
+from backend.pipeline.sentences import number_sentences
+from backend.pipeline.validate import Index
+from backend.schemas import Section, Sentence
+from backend.tests import decision_fakes as fakes
+from backend.tests.factories import local, plain
+
+LONG = "The lamp went out and the whole house fell silent while she counted every one of her slow careful breaths in the dark hall tonight."
+BOOK = number_sentences(
+    [Section(title="One", paragraphs=["Mara opened the door. " + LONG + " Tobin was gone.", "She read his letter twice."])]
+)
+INDEX = Index(BOOK)
+
+
+@pytest.fixture(autouse=True)
+def hybrid():
+    with use_engine("gemini_hybrid"):
+        yield
+
+
+def seg(sid="c01-01", start="P0001.S1", end="P0002.S1", characters=None, **fields):
+    characters = [local("Mara"), local("Tobin"), local("The Baker")] if characters is None else characters
+    made = plain(sid, 0.0, 1.0, characters=characters, title="The dark hall", **fields)
+    return made.model_copy(update={"start": start, "end": end})
+
+
+def answer(q, shared):
+    table = {
+        "intensity": 5.6,  # level index: 5.6 -> round 6 -> intensity 7
+        "valence": 2.4,  # 2.4 -> round 2 -> valence -3
+        "dominant_emotion": "fear",
+        "narrative_mode": "scene",
+        "kind": "letter",
+        "time_frame": "past",
+        "evidence": "P0001.S2",
+        "c0_presence": "on_scene", "c0_role": "main", "c0_emotion": "fear",
+        "c1_presence": "mentioned", "c1_role": "supporting", "c1_emotion": "sadness",
+        "c2_presence": "absent", "c2_role": "supporting", "c2_emotion": "no_clear_emotion",
+    }
+    if q.key == "reader_feeling":
+        return fakes.choice(q, "suspense", 0.55, second="sadness", p2=0.3)
+    return table[q.key]
+
+
+def run_labels(segments, profile="narrative_fiction"):
+    return asyncio.run(label_segments(INDEX, segments, profile, "Test Book"))
+
+
+def test_one_decision_call_per_segment_with_self_contained_questions(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    run_labels([seg("c01-01"), seg("c01-02", start="P0002.S1", end="P0002.S1", characters=[])])
+    assert len(calls) == 2 and {c["stage"] for c in calls} == {"label"}
+    first = next(c for c in calls if len(c["questions"]) > 8)
+    assert "[P0001.S1] Mara opened the door." in first["input"] and "Passage title: The dark hall" in first["input"]
+    keys = [q.key for q in first["questions"]]
+    assert keys[:7] == ["intensity", "valence", "dominant_emotion", "reader_feeling", "narrative_mode", "kind", "time_frame"]
+    assert "c2_emotion" in keys and keys[-1] == "evidence"
+    by_key = {q.key: q for q in first["questions"]}
+    assert all('"The dark hall"' in q.text for q in first["questions"])  # every question names the passage
+    assert "'Tobin'" in by_key["c1_presence"].text
+    assert "about the reader, not about the characters" in by_key["reader_feeling"].text
+    assert len(by_key["intensity"].levels) == 10 and len(by_key["valence"].levels) == 11
+    assert len(by_key["dominant_emotion"].options) == 12 and len(by_key["reader_feeling"].options) == 12
+    assert set(by_key["c0_presence"].options) == {"on_scene", "mentioned", "remote", "absent"}
+    assert by_key["c0_presence"].catch_all == "absent"
+    assert len(by_key["c0_emotion"].options) == 13 and by_key["c0_emotion"].catch_all == "no_clear_emotion"
+    assert by_key["evidence"].options["P0001.S3"] == "Tobin was gone."
+    # A one-sentence segment has no evidence question: the sentence is the evidence.
+    other = next(c for c in calls if c is not first)
+    assert "evidence" not in [q.key for q in other["questions"]]
+
+
+def test_rules_of_the_label_table(monkeypatch):
+    fakes.install(monkeypatch, answer)
+    (labelled,), stats = run_labels([seg()])
+    assert stats.labelled == 1 and stats.fallbacks == 0
+    assert labelled.emotional_level.intensity == 7 and labelled.emotional_level.valence == -3
+    assert labelled.emotional_level.dominant_emotion == "fear"
+    assert labelled.reader_feeling.primary == "suspense" and labelled.reader_feeling.secondary == "sadness"
+    assert (labelled.narrative_mode, labelled.kind, labelled.time_frame) == ("scene", "letter", "past")
+    assert [(c.name, c.presence, c.role, c.emotion) for c in labelled.characters] == [
+        ("Mara", "on_scene", "main", "fear"),
+        ("Tobin", "mentioned", "supporting", None),  # emotion ignored unless on_scene or remote
+    ]  # The Baker was "absent": dropped
+    assert labelled.evidence_quote == " ".join(LONG.split()[:19]) and len(LONG.split()) > 19
+    assert labelled.quote_found is True
+    assert labelled.decision.source == "decision" and labelled.decision.reader_feeling == 0.55
+    assert labelled.decision.intensity_score == 6.6 and labelled.decision.valence_score == -2.6
+    assert 0 < labelled.confidence <= 1
+
+
+def test_secondary_needs_more_than_the_threshold(monkeypatch):
+    def weak_second(q, shared):
+        if q.key == "reader_feeling":
+            return fakes.choice(q, "suspense", 0.6, second="sadness", p2=0.25)
+        return answer(q, shared)
+
+    fakes.install(monkeypatch, weak_second)
+    (labelled,), _ = run_labels([seg()])
+    assert labelled.reader_feeling.secondary is None
+
+
+def test_kind_options_follow_the_profile():
+    sentences = INDEX.sentences
+    fiction = {q.key: q for q in segment_questions(seg(), sentences, "narrative_fiction")}
+    expository = {q.key: q for q in segment_questions(seg(), sentences, "expository")}
+    assert set(expository["kind"].options) == {"anecdote", "lesson", "argument", "example"}
+    assert "scene" in fiction["kind"].options and "lesson" not in fiction["kind"].options
+    assert "neutral definition" in expository["intensity"].levels[0]
+    assert "routine" in fiction["intensity"].levels[0]
+
+
+def test_evidence_options_are_capped_for_very_long_segments():
+    many = [Sentence(id=f"P{n:04d}.S1", text="Yes." if n % 3 == 0 else f"This is sentence number {n} of many.") for n in range(600)]
+    options = evidence_options(many)
+    assert len(options) == 200
+    assert "Yes." not in options.values()
+    assert list(options)[0] == "P0001.S1" and list(options) == sorted(options)
+    few = [Sentence(id=f"P{n:04d}.S1", text="Yes.") for n in range(255)]
+    assert len(evidence_options(few)) == 255  # at the limit: untouched
+
+
+def test_quote_window():
+    assert quote_from("Short sentence.") == "Short sentence."
+    assert len(quote_from(LONG).split()) == 19
+
+
+@pytest.mark.parametrize("error", [llm.DecisionBlocked("blocked"), llm.LLMError("down")])
+def test_blocked_segment_gets_one_haiku_call(monkeypatch, error):
+    async def failing(stage, shared_input, questions):
+        raise error
+
+    seen = []
+
+    async def fake_call(stage, role, messages, schema):
+        seen.append((stage, role, schema))
+        assert "[P0001.S2]" in messages[-1]["content"] and "Mara, Tobin, The Baker" in messages[-1]["content"]
+        return FallbackLabels(
+            narrative_mode="summary", kind="flashback", time_frame="past", intensity=4, valence=-1,
+            dominant_emotion="sadness", reader_primary="curiosity", reader_secondary="curiosity",
+            characters=[
+                {"name": "Mara", "presence": "on_scene", "role": "main", "emotion": "sadness"},
+                {"name": "Tobin", "presence": "absent"},
+            ],
+            evidence_sentence_id="P0001.S3",
+        )
+
+    monkeypatch.setattr(llm, "decide", failing)
+    monkeypatch.setattr(llm, "call", fake_call)
+    with llm.track_usage() as usage:
+        (labelled,), stats = run_labels([seg()])
+    assert seen == [("label", "cheap", FallbackLabels)]
+    assert stats.fallbacks == 1 and stats.labelled == 0 and usage.fallbacks == {"label": 1}
+    assert labelled.decision.source == "haiku_fallback"
+    assert labelled.kind == "flashback" and labelled.emotional_level.intensity == 4
+    assert labelled.reader_feeling.secondary is None  # same as primary: dropped
+    assert [(c.name, c.presence) for c in labelled.characters] == [("Mara", "on_scene"), ("The Baker", "mentioned")]
+    assert labelled.evidence_quote == "Tobin was gone." and labelled.quote_found
+
+
+def test_segment_stays_unlabelled_when_both_paths_fail(monkeypatch):
+    async def failing(*args, **kwargs):
+        raise llm.LLMError("down")
+
+    monkeypatch.setattr(llm, "decide", failing)
+    monkeypatch.setattr(llm, "call", failing)
+    (labelled,), stats = run_labels([seg()])
+    assert stats.unlabelled == 1 and labelled.decision.source == "unlabelled" and labelled.confidence == 0.1
+
+
+def test_whys_are_written_in_batches_of_25(monkeypatch):
+    batches = []
+
+    async def fake_call(stage, role, messages, schema):
+        assert (stage, role, schema) == ("why", "cheap", WhyReply)
+        user = messages[-1]["content"]
+        ids = [line.split(" | ")[0].removeprefix("- id: ") for line in user.splitlines() if line.startswith("- id: ")]
+        batches.append(ids)
+        if "s30" in ids:
+            raise llm.LLMError("down")
+        return WhyReply(items=[{"id": i, "why": f"Because of {i}."} for i in ids if i != "s03"])
+
+    monkeypatch.setattr(llm, "call", fake_call)
+    segments = [seg(f"s{n:02d}") for n in range(60)]
+    stats = label.LabelStats()
+    out = asyncio.run(add_whys(segments, "Test Book", "narrative_fiction", stats))
+    assert sorted(len(b) for b in batches) == [10, 25, 25]
+    assert out[0].reader_feeling.why == "Because of s00."
+    assert out[3].reader_feeling.why == "The passage leaves the reader with a sense of suspense."  # missing item
+    assert out[30].reader_feeling.why.startswith("The passage leaves") and stats.why_failed == 25
+    assert out[59].reader_feeling.why == "Because of s59."
+
+
+def test_apply_answers_is_pure(monkeypatch):
+    calls = fakes.install(monkeypatch, answer)
+    segment = seg()
+    run_labels([segment])
+    assert segment.evidence_quote == "a quote" and segment.decision is None  # the input is not changed

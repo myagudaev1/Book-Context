@@ -14,19 +14,23 @@ def build_question(
     block: str,
     key: str,
     options: dict[str, str] | None = None,
+    only: list[str] | None = None,
     **values: str,
 ) -> DecisionQuestion:
     """One question from block `block` of prompt file `prompt`.
 
     `values` fill {{placeholders}} in the text. `options` are added to (or
     replace same-named) options of the template, for choices whose options
-    come from the book.
+    come from the book. `only` keeps just those template options (for example
+    the segment kinds allowed for the book profile).
     """
     template = decision_templates(prompt)[block]
     text = str(template["text"]).strip()
     for name, value in values.items():
         text = text.replace("{{" + name + "}}", value)
     merged = {str(k): str(v or "") for k, v in (template.get("options") or {}).items()}
+    if only is not None:
+        merged = {k: v for k, v in merged.items() if k in only}
     merged.update(options or {})
     return DecisionQuestion(
         key=key,

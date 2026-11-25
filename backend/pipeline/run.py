@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable, Iterator, get_args
 
 from backend import llm
-from backend.config import ROOT, load_config, prompts_hash
+from backend.config import ROOT, active_engine, active_prompt_versions, load_config, prompts_hash
 from backend.ingest import ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
@@ -30,7 +30,15 @@ from backend.pipeline.profile import detect_profile
 from backend.pipeline.sentences import number_sentences
 from backend.pipeline.storylines import MAX_STORYLINES, MIN_SEGMENTS, MIN_STORYLINES, assign_storylines
 from backend.pipeline.trailer import FICTION_PROFILES, SPOILER_CUTOFF, make_trailer, trailer_problems
-from backend.pipeline.validate import fold_frames, recompute_frame_bounds, validate_and_join
+from backend.pipeline.label import LabelStats, add_whys, label_segments
+from backend.pipeline.validate import (
+    Index,
+    finish_extraction,
+    fold_frames,
+    recompute_frame_bounds,
+    validate_and_join,
+    validate_chunks,
+)
 from backend.schemas import (
     MAX_SEGMENT_DEPTH,
     ArcPoint,
@@ -94,7 +102,10 @@ def load_cached(sha: str) -> Book | None:
 
 
 async def run_book(
-    path: Path, on_progress: Progress | None = None, profile_override: ProfileName | None = None
+    path: Path,
+    on_progress: Progress | None = None,
+    profile_override: ProfileName | None = None,
+    force: bool = False,
 ) -> Book:
     """Analyse one book, or return its cached result. Raises IngestError,
     PipelineError or llm.LLMError; progress gets an `error` stage first.
@@ -102,12 +113,13 @@ async def run_book(
     With `profile_override` the book is re-analysed with that profile and
     `profile.overridden` is set. Genre, POV and language are reused from the
     cached result when there is one, so the profile call is skipped; the new
-    result replaces the cached one."""
+    result replaces the cached one. `force` analyses the book again even
+    when a cached result exists, and replaces it."""
     report = on_progress or (lambda stage, progress, message: None)
     path = Path(path)
     sha = file_sha256(path)
     cached = load_cached(sha)
-    if profile_override is None and cached is not None:
+    if profile_override is None and cached is not None and not force:
         report("done", 1.0, "Loaded from cache")
         return cached
     previous = None
@@ -131,11 +143,15 @@ async def _run(
     previous: Profile | None = None,
 ) -> Book:
     cfg = load_config()
+    hybrid = active_engine() == "gemini_hybrid"
+    label_stats = LabelStats()
     seconds: dict[str, float] = {}
 
     @contextmanager
-    def stage(name: str, message: str) -> Iterator[None]:
-        report(name, 0.0, message)
+    def stage(name: str, message: str, shown_as: str | None = None) -> Iterator[None]:
+        """Times a stage. `shown_as` is the status stage the user sees when
+        `name` is only a timing key (the API's stage list is fixed)."""
+        report(shown_as or name, 0.0, message)
         started = time.perf_counter()
         yield
         seconds[name] = round(time.perf_counter() - started, 2)
@@ -171,9 +187,24 @@ async def _run(
                 report("extracting", done / total, f"extracting {done}/{total}")
 
             extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
-            extraction = await asyncio.to_thread(
-                validate_and_join, book, chunks, extractions, frames=profile.profile != "expository"
-            )
+            if not hybrid:
+                extraction = await asyncio.to_thread(
+                    validate_and_join, book, chunks, extractions, frames=profile.profile != "expository"
+                )
+        if hybrid:
+            # Labels go between the two halves of validation: sibling merging
+            # and frame building need the kind and time frame of each segment.
+            index = await asyncio.to_thread(Index, book)
+            pieces, failed, dropped = validate_chunks(index, chunks, extractions)
+            with stage("labelling", "Labelling contexts", shown_as="extracting"):
+
+                def labelled(done: int, total: int) -> None:
+                    report("extracting", done / total, f"labelling {done}/{total}")
+
+                pieces, label_stats = await label_segments(index, pieces, profile.profile, meta_title, labelled)
+            with stage("why", "Explaining reader feelings", shown_as="extracting"):
+                pieces = await add_whys(pieces, meta_title, profile.profile, label_stats)
+            extraction = finish_extraction(index, pieces, failed, dropped, frames=profile.profile != "expository")
         if not extraction.segments:
             raise PipelineError("No contexts could be extracted from this book.")
 
@@ -241,10 +272,19 @@ async def _run(
             tokens_out=usage.tokens_out,
             cost_usd=round(usage.cost_usd, 4),
             seconds_by_stage=seconds,
+            calls=usage.calls,
+            decision_calls=usage.decision_calls,
+            fallbacks=dict(usage.fallbacks),
+            unlabelled_segments=label_stats.unlabelled,
         ),
         versions=BookVersions(
-            prompt_versions=dict(cfg.prompt_versions),
-            models={"cheap": cfg.models.cheap, "strong": cfg.models.strong},
+            prompt_versions=active_prompt_versions(),
+            models={
+                "cheap": cfg.models.cheap,
+                "strong": cfg.models.strong,
+                **({"decision": cfg.decision.model} if hybrid else {}),
+            },
+            engine=active_engine(),
         ),
     )
     output, _ = validate_book(output, list(book.lookup()))

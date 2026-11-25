@@ -41,7 +41,7 @@ from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.config import prompts_hash, use_engine
+from backend.config import active_engine, prompts_hash, use_engine
 from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
@@ -103,7 +103,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         elif args.command == "stats":
             return _stats()
         else:
-            asyncio.run(_run(args.file))
+            asyncio.run(_run(args.file, force=args.no_cache))
     except (IngestError, PipelineError, LLMError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
@@ -341,7 +341,10 @@ def upgrade_cached(book: Book, source: Path | None) -> Book:
     return book
 
 
-async def _run(path: Path) -> None:
+async def _run(path: Path, force: bool = False) -> None:
+    if force and active_engine() == "claude":
+        # The claude cache files are the demo-v1 results: never overwrite them.
+        raise PipelineError("--no-cache is only allowed with --engine gemini_hybrid.")
     last = {"line": ""}
 
     def progress(stage: str, fraction: float, message: str) -> None:
@@ -352,7 +355,7 @@ async def _run(path: Path) -> None:
             last["line"] = line
 
     started = time.perf_counter()
-    book = await run_book(path, progress)
+    book = await run_book(path, progress, force=force)
     print()
     print_book(book, time.perf_counter() - started)
 

@@ -482,11 +482,18 @@ class BookStats(BaseModel):
     tokens_out: int = 0
     cost_usd: float = 0.0
     seconds_by_stage: dict[str, float] = {}
+    calls: int = 0  # provider calls of the run (0 in results saved before this field existed)
+    # engine gemini_hybrid only
+    decision_calls: int = 0
+    fallbacks: dict[str, int] = {}  # stage -> Decision steps replaced by the Claude path
+    unlabelled_segments: int = 0  # Decision and Haiku labelling both failed
+    storyline_stretches: dict[str, int] = {}  # storyline id -> separate stretches in reading order
 
 
 class BookVersions(BaseModel):
     prompt_versions: dict[str, str]
     models: dict[str, str]
+    engine: Literal["claude", "gemini_hybrid"] = "claude"
 
 
 class Book(BaseModel):
