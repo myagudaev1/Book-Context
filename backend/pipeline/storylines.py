@@ -11,14 +11,23 @@ after that is repaired deterministically (an orphan segment joins its
 neighbour's storyline, a too-small storyline folds into its segments'
 secondary or neighbouring storyline). Synthetic frame segments are not sent;
 they take the majority storyline of the segments inside them.
+
+Engine gemini_hybrid (spec section 3.1): one Haiku call names the threads
+(`storylines_names_v1`), one Decision call assigns every segment (a choice
+among the threads plus "other"), and code enforces the same rules. If the
+Decision call fails or fewer threads survive than the book needs, the Sonnet
+path above runs instead.
 """
 
 import json
 from collections import Counter
 
+from pydantic import BaseModel, Field
+
 from backend import llm
-from backend.config import render_prompt
-from backend.schemas import Character, Segment, Storyline, StorylineReply
+from backend.config import active_engine, render_prompt, threshold
+from backend.pipeline.decisions import build_question
+from backend.schemas import Character, DecisionAnswer, Segment, Storyline, StorylineReply
 
 MIN_STORYLINES, MAX_STORYLINES, MIN_SEGMENTS = 3, 12, 2
 CHARACTERS_SHOWN = 6
@@ -52,6 +61,13 @@ async def assign_storylines(
         segments=segments_text(real, characters),
     )
     ids = [s.id for s in real]
+    if active_engine() == "gemini_hybrid":
+        try:
+            names, assignments = await decide_storylines(real, characters, title, profile, label, low, high)
+        except llm.LLMError:
+            llm.note_fallback("storylines")  # blocked, failed or too few threads: the Sonnet path below
+        else:
+            return finalize(names, assignments, segments)
     reply = await llm.call("storylines", "strong", messages, StorylineReply)
     problems = storyline_problems(reply, ids, low, high)
     if problems:
@@ -237,3 +253,91 @@ def finalize(
         for key in first_seen
     ]
     return storylines, result
+
+
+# ---------- engine gemini_hybrid: Haiku names the threads, Decision assigns ----------
+
+OTHER = "other"
+
+
+class ThreadDraft(BaseModel):
+    id: str
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=400)
+
+
+class ThreadNames(BaseModel):
+    storylines: list[ThreadDraft]
+
+
+async def decide_storylines(
+    real: list[Segment], characters: list[Character], title: str, profile: str, label: str, low: int, high: int
+) -> tuple[dict[str, tuple[str, str]], Assignments]:
+    """Returns key -> (name, description) and a complete assignment, like `repair`.
+    Raises LLMError when the result cannot satisfy the rules."""
+    lines = segments_text(real, characters)
+    messages = render_prompt(
+        "storylines_names", title=title, profile=profile, label=label, low=str(low), high=str(high), segments=lines
+    )
+    drafts = (await llm.call("storyline_names", "cheap", messages, ThreadNames)).storylines[:high]
+    if len(drafts) < low:
+        raise llm.LLMError(f"storylines: only {len(drafts)} threads named, {low} needed")
+    names = {f"T{n}": (d.name, d.description) for n, d in enumerate(drafts, start=1)}
+    options = {key: f"{name}: {description}".rstrip(": ") for key, (name, description) in names.items()}
+    threads = "\n".join(f"{key}: {text}" for key, text in options.items())
+    shared = f"Book title: {title}\n\nThreads of this book:\n{threads}\n\nSegments, one JSON object per line:\n{lines}"
+    questions = [
+        build_question("decision_storyline", "thread", f"s{n}", options=options, segment=s.id, title=s.title)
+        for n, s in enumerate(real)
+    ]
+    answers = (await llm.decide("storylines", shared, questions)).answers
+    ranked = {s.id: answers[f"s{n}"] for n, s in enumerate(real)}
+    names, assigned = enforce_rules(names, ranked, [s.id for s in real])
+    if len(names) < low:
+        raise llm.LLMError(f"storylines: only {len(names)} threads survive, {low} needed")
+    return names, assigned
+
+
+def enforce_rules(
+    names: dict[str, tuple[str, str]], answers: dict[str, DecisionAnswer], segment_ids: list[str]
+) -> tuple[dict[str, tuple[str, str]], Assignments]:
+    """Every segment gets its most probable real thread ("other" never wins).
+    Threads with fewer than 2 segments are dropped, smallest first, and their
+    segments move to their next best surviving thread. The secondary is the
+    next surviving thread when its probability is above the threshold."""
+    cutoff = threshold("secondary")
+    order = {sid: [(k, p) for k, p in answers[sid].ranked() if k != OTHER] for sid in segment_ids}
+    live = set(names)
+
+    def assign() -> Assignments:
+        out: Assignments = {}
+        for sid in segment_ids:
+            best = [(k, p) for k, p in order[sid] if k in live]
+            secondary = best[1][0] if len(best) > 1 and best[1][1] > cutoff else None
+            out[sid] = (best[0][0], secondary)
+        return out
+
+    while True:
+        assigned = assign()
+        counts = Counter(primary for primary, _ in assigned.values())
+        small = [k for k in live if counts[k] < MIN_SEGMENTS]
+        if not small or len(live) <= 1:
+            break
+        live.discard(min(small, key=lambda k: (counts[k], k)))
+    used = {primary for primary, _ in assigned.values()}
+    return {k: v for k, v in names.items() if k in used}, assigned
+
+
+def storyline_stretches(segments: list[Segment]) -> dict[str, int]:
+    """Storyline id -> number of separate stretches of real segments in
+    reading order. A book cut into one thread per act shows 1 everywhere
+    (the "staircase"); threads that weave through the book show more."""
+    real = sorted((s for s in segments if not s.synthetic), key=lambda s: (s.position_start, -s.position_end))
+    stretches: Counter = Counter()
+    previous = None
+    for s in real:
+        current = getattr(s, "storyline_id", None)
+        if current and current != previous:
+            stretches[current] += 1
+        previous = current
+    return dict(sorted(stretches.items()))

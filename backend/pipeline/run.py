@@ -28,7 +28,13 @@ from backend.pipeline.extract import extract_chunks
 from backend.pipeline.merge import apply_merge, merge_characters, normalize
 from backend.pipeline.profile import detect_profile
 from backend.pipeline.sentences import number_sentences
-from backend.pipeline.storylines import MAX_STORYLINES, MIN_SEGMENTS, MIN_STORYLINES, assign_storylines
+from backend.pipeline.storylines import (
+    MAX_STORYLINES,
+    MIN_SEGMENTS,
+    MIN_STORYLINES,
+    assign_storylines,
+    storyline_stretches,
+)
 from backend.pipeline.trailer import FICTION_PROFILES, SPOILER_CUTOFF, make_trailer, trailer_problems
 from backend.pipeline.label import LabelStats, add_whys, label_segments
 from backend.pipeline.validate import (
@@ -276,6 +282,7 @@ async def _run(
             decision_calls=usage.decision_calls,
             fallbacks=dict(usage.fallbacks),
             unlabelled_segments=label_stats.unlabelled,
+            storyline_stretches=storyline_stretches(segments) if hybrid else {},
         ),
         versions=BookVersions(
             prompt_versions=active_prompt_versions(),
