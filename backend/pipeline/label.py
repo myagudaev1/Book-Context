@@ -38,6 +38,7 @@ from backend.schemas import (
 
 PROMPT = "decision_segment"
 MAX_QUOTE_WORDS = 19  # evidence quotes stay under 20 words
+MIN_QUOTE_WORDS = 8  # a long sentence is cut at a clause end only if this much is left
 MAX_EVIDENCE_OPTIONS = 255  # API limit on choice options
 EVIDENCE_SAMPLE = 200  # options kept when a segment has more sentences than the limit
 MIN_EVIDENCE_WORDS = 5
@@ -143,9 +144,19 @@ def segment_questions(segment: Segment, sentences: list[Sentence], profile: Prof
 
 
 def quote_from(text: str) -> str:
-    """The sentence, or its first 19 words if it is longer."""
+    """The sentence, or its first 19 words if it is longer. A long sentence
+    is cut at the last comma, semicolon, colon or dash inside those 19 words
+    when that keeps at least 8 of them, so the quote ends on a clause and not
+    in the middle of one (seen in the UI: most quotes of a 19th-century novel
+    stopped mid-phrase)."""
     words = text.split()
-    return text.strip() if len(words) <= MAX_QUOTE_WORDS else " ".join(words[:MAX_QUOTE_WORDS])
+    if len(words) <= MAX_QUOTE_WORDS:
+        return text.strip()
+    window = words[:MAX_QUOTE_WORDS]
+    for n in range(len(window), MIN_QUOTE_WORDS - 1, -1):
+        if window[n - 1][-1] in ",;:—–":
+            return " ".join(window[:n]).rstrip(",;:—– ")
+    return " ".join(window)
 
 
 def apply_answers(segment: Segment, sentences: list[Sentence], answers: dict[str, DecisionAnswer]) -> Segment:

@@ -107,7 +107,7 @@ def test_rules_of_the_label_table(monkeypatch):
         ("Mara", "on_scene", "main", "fear"),
         ("Tobin", "mentioned", "supporting", None),  # emotion ignored unless on_scene or remote
     ]  # The Baker was "absent": dropped
-    assert labelled.evidence_quote == " ".join(LONG.split()[:19]) and len(LONG.split()) > 19
+    assert labelled.evidence_quote == " ".join(LONG.split()[:19]) and len(LONG.split()) > 19  # no clause end to cut at
     assert labelled.quote_found is True
     assert labelled.decision.source == "decision" and labelled.decision.reader_feeling == 0.55
     assert labelled.decision.intensity_score == 6.6 and labelled.decision.valence_score == -2.6
@@ -172,6 +172,10 @@ def test_evidence_options_are_capped_for_very_long_segments():
 def test_quote_window():
     assert quote_from("Short sentence.") == "Short sentence."
     assert len(quote_from(LONG).split()) == 19
+    clauses = "The examination passed like a dream from my memory, when I saw the lifeless form of my friend stretched before me that night."
+    assert quote_from(clauses) == "The examination passed like a dream from my memory"
+    early = "Yes, " + LONG  # the only clause end comes too early to keep
+    assert len(quote_from(early).split()) == 19
 
 
 @pytest.mark.parametrize("error", [llm.DecisionBlocked("blocked"), llm.LLMError("down")])
