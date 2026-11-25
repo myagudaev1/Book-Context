@@ -1,7 +1,8 @@
 """The decision segmenter (engine gemini_hybrid, segmenter decision; Phase B).
 
 Gemini Decision answers closed questions about where contexts may change and
-how they nest; `context_builder` turns the answers into contexts. Three passes:
+how they nest; `dp_segmenter` and `context_builder` turn the answers into
+contexts. Three passes:
 
 1. windows of about `window_tokens` of text, each owning a block of sentences
    and showing `context_tokens` before and after it: per sentence, "does a new
@@ -11,19 +12,19 @@ how they nest; `context_builder` turns the answers into contexts. Three passes:
    small call asks at which of the next sentences the passage ends, and that
    sentence becomes a cut too. Cuts at `thresholds.protect` or more (pass-1
    change, or the end answer) are protected;
-2. join rounds over neighbouring drafts: "are these two drafts one context?",
-   never across a protected cut, joining the most probable pairs above
-   `thresholds.join` first (or every such pair, with `join_chain`) and asking
-   again only around each join, at most `pass2_rounds` rounds; then a split
-   check for drafts over `max_context_words`;
+2. dynamic programming over the pass-1 probabilities (`dp_segmenter`): the
+   cuts that maximise log p at cuts, log(1 - p) elsewhere and a log-normal
+   length score per context, with the protected cuts forced and no context
+   over `max_context_words`. No model call; a split question is asked only as
+   a fallback for a draft still over the cap;
 3. groups of final contexts: "how does this context relate to the one before
    it?", "what kind of passage is it?" and "is it told by a different
    narrator?"; then, for every embedded passage, "where does it end?", and
    "which earlier context does it return to?" for other likely returns.
 
-The full rule of what makes a new context heads the shared input of passes 1
-and 2, and every question of those passes repeats it in one line, because a
-question cannot see the others. All windows and groups of one pass run in
+The full rule of what makes a new context heads the shared input of pass 1
+and of the split check, and every question of those repeats it in one line,
+because a question cannot see the others. All windows and groups of one pass run in
 parallel. Every probability is kept in a `ContextRun` so thresholds can be
 tuned offline without new calls. No book text is logged; the text goes only
 into the Decision calls.
@@ -31,7 +32,7 @@ into the Decision calls.
 Safety blocks (`DecisionBlocked`): a refused pass-1 window is split by Haiku
 with the `extract_v4` path instead (`split_blocked_windows`); its segment
 starts become protected cuts. A refused call of a later pass is skipped and
-its defaults are used (no join, no split, no passage end, the nesting pass 1
+its defaults are used (no split, no passage end, the nesting pass 1
 suggested). Both are counted in `stats.fallbacks`. When the whole result is
 unusable (`unusable`), run.py replaces it with the Haiku segmenter.
 """
@@ -43,6 +44,7 @@ from dataclasses import dataclass, field
 from backend import llm
 from backend.config import claude_concurrency, decision_templates, load_config
 from backend.pipeline import context_builder as cb
+from backend.pipeline import dp_segmenter as dp
 from backend.pipeline.decisions import build_question
 from backend.pipeline.extract import extract_chunk
 from backend.pipeline.sentences import render_range
@@ -141,25 +143,6 @@ def excerpt(book: NumberedBook, sents: Sentences, rng: cb.Range, head: int, tail
     return "\n".join(parts)
 
 
-def token_excerpt(sents: Sentences, rng: cb.Range, budget: int) -> tuple[cb.Range, cb.Range] | None:
-    """For a range over three times `budget` tokens: its first and last stretch
-    of about `budget` tokens each (at least one sentence). None if it is short."""
-    a, b = rng
-    if sum(sents.tokens[a : b + 1]) <= 3 * budget:
-        return None
-    h, used = a, 0
-    while h <= b and used + sents.tokens[h] <= budget:
-        used += sents.tokens[h]
-        h += 1
-    h = max(h, a + 1)  # head is a .. h-1
-    t, used = b + 1, 0
-    while t - 1 >= h and used + sents.tokens[t - 1] <= budget:
-        t -= 1
-        used += sents.tokens[t]
-    t = min(t, b)  # tail is t .. b
-    return (a, h - 1), (t, b)
-
-
 @dataclass
 class PassStats:
     calls: int = 0
@@ -187,10 +170,9 @@ class ContextRun:
     sentence_end: dict[int, dict[str, float]] = field(default_factory=dict)  # sentence-level end answers, by start
     sentence_listed: dict[int, list[int]] = field(default_factory=dict)  # the sentences offered, by start
     end_cuts: dict[int, int] = field(default_factory=dict)  # passage start -> sentence where it ends (added cut)
-    protected: list[int] = field(default_factory=list)  # cuts pass 2 never joins away
-    pass2: list[dict] = field(default_factory=list)  # per join round: drafts, same, events
-    splits: list[dict] = field(default_factory=list)  # per split round of oversized drafts
-    merge_small: list[dict] = field(default_factory=list)
+    protected: list[int] = field(default_factory=list)  # forced cuts of pass 2
+    pass2: dict = field(default_factory=dict)  # the dynamic programming: settings, forced, exempt, cuts, score
+    splits: list[dict] = field(default_factory=list)  # split fallback rounds for drafts still over the cap
     contexts: list[cb.Range] = field(default_factory=list)  # after pass 2; pass-3 answers index these
     nest: list[dict[str, float]] = field(default_factory=list)
     kind: list[dict[str, float]] = field(default_factory=list)
@@ -350,87 +332,25 @@ def groups(ranges: list[cb.Range], sents: Sentences, budget: int) -> list[list[i
     return group_sizes([sum(sents.tokens[a : b + 1]) for a, b in ranges], budget)
 
 
-def runs_of(indexes: set[int]) -> list[list[int]]:
-    """Sorted indexes split into runs of consecutive numbers."""
-    out: list[list[int]] = []
-    for k in sorted(indexes):
-        if out and k == out[-1][-1] + 1:
-            out[-1].append(k)
-        else:
-            out.append([k])
-    return out
-
-
 # ---------- pass 2 ----------
 
 
-def _draft_block(book: NumberedBook, sents: Sentences, drafts: list[cb.Range], k: int, budget: int | None) -> tuple[str, int]:
-    """The text of draft k for the shared input (head and tail only if `budget`
-    is set and the draft is long), with its token count."""
+def _draft_block(book: NumberedBook, sents: Sentences, drafts: list[cb.Range], k: int) -> tuple[str, int]:
+    """The text of draft k for the shared input, with its token count."""
     a, b = drafts[k]
     header = f"=== Draft D{k + 1} (sentences {sents.ids[a]} to {sents.ids[b]}) ===\n"
-    cut = token_excerpt(sents, drafts[k], budget) if budget else None
-    if cut is None:
-        return header + text(book, sents, drafts[k]), sum(sents.tokens[a : b + 1])
-    (h0, h1), (t0, t1) = cut
-    body = text(book, sents, (h0, h1)) + "\n[... middle of the draft left out ...]\n" + text(book, sents, (t0, t1))
-    return header + body, sum(sents.tokens[h0 : h1 + 1]) + sum(sents.tokens[t0 : t1 + 1])
-
-
-async def ask_joins(
-    book: NumberedBook,
-    sents: Sentences,
-    title: str,
-    profile: ProfileName,
-    drafts: list[cb.Range],
-    pairs: set[int],
-    round_no: int,
-    run: ContextRun,
-) -> dict[int, float]:
-    """"Are drafts k and k+1 one context?" for each pair in `pairs`. Only the
-    drafts of those pairs are shown; after the first round, long drafts are
-    shown as their first and last part."""
-    cfg = load_config().segmenter_settings
-    words = _words(profile)
-    stats = run.stats.setdefault("pass2", PassStats())
-    budget = cfg.excerpt_tokens if round_no > 1 else None
-    blocks = {k: _draft_block(book, sents, drafts, k, budget) for k in {d for p in pairs for d in (p, p + 1)}}
-    plan: list[tuple[list[int], list[int]]] = []  # (drafts shown, pairs asked)
-    asked: set[int] = set()
-    for chain in runs_of(set(blocks)):
-        for group in group_sizes([blocks[k][1] for k in chain], cfg.group_tokens):
-            shown = [chain[g] for g in group]
-            mine = [k for k in shown if k in pairs and k + 1 in shown and k not in asked]
-            asked |= set(mine)
-            if mine:
-                plan.append((shown, mine))
-    same: dict[int, float] = {}
-
-    async def one(shown: list[int], mine: list[int]) -> None:
-        questions = [
-            build_question(PROMPT, "same", f"j{k}", a=f"D{k + 1}", b=f"D{k + 2}", anchor=words.anchor) for k in mine
-        ]
-        shared = "\n\n".join([f"Book title: {title}", words.rules, INPUT_NOTE] + [blocks[k][0] for k in shown])
-        result = await decide_or_skip("seg_pass2", shared, questions, run)
-        if result is None:
-            return  # no answer: these pairs are not joined
-        stats.add(result, len(questions))
-        for k in mine:
-            same[k] = round(result.answers[f"j{k}"].p_yes, 4)
-
-    await asyncio.gather(*(one(shown, mine) for shown, mine in plan))
-    return same
+    return header + text(book, sents, drafts[k]), sum(sents.tokens[a : b + 1])
 
 
 async def ask_splits(
     book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, drafts: list[cb.Range], which: set[int], run: ContextRun
 ) -> dict[int, float]:
-    """"Does draft k hold more than one context?" for the oversized drafts."""
+    """"Does draft k hold more than one context?" for drafts still over the cap (fallback)."""
     cfg = load_config().segmenter_settings
     words = _words(profile)
     stats = run.stats.setdefault("pass2", PassStats())
     order = sorted(which)
-    blocks = {k: _draft_block(book, sents, drafts, k, None) for k in order}
+    blocks = {k: _draft_block(book, sents, drafts, k) for k in order}
     split: dict[int, float] = {}
 
     async def one(ks: list[int]) -> None:
@@ -466,42 +386,36 @@ async def pass2(
     sents: Sentences,
     title: str,
     profile: ProfileName,
-    drafts: list[cb.Range],
-    protected: set[int],
+    p_change: list[float],
+    forced: set[int],
+    exempt: set[int],
     run: ContextRun,
 ) -> list[cb.Range]:
-    """Join rounds, then the split check of oversized drafts. A pair whose
-    second draft starts at a `protected` sentence is never asked or joined."""
+    """Dynamic programming over the pass-1 probabilities, then the split
+    question for any draft still over the cap (only a draft the cap could not
+    cut, so in practice none)."""
     cfg = load_config().segmenter_settings
-    th = cfg.thresholds
-    p_change = run.p_change()
     started = time.perf_counter()
-
-    def open_pairs(drafts: list[cb.Range], pairs: set[int]) -> set[int]:
-        return {k for k in pairs if drafts[k + 1][0] not in protected}
-
-    pairs = open_pairs(drafts, set(range(len(drafts) - 1)))
-    for round_no in range(1, cfg.pass2_rounds + 1):
-        if not pairs:
-            break
-        same = await ask_joins(book, sents, title, profile, drafts, pairs, round_no, run)
-        result = cb.join_round(drafts, same, th["join"], chain=cfg.join_chain)
-        run.pass2.append(
-            {"round": round_no, "drafts": [list(d) for d in drafts], "same": same, "events": result.events}
-        )
-        if not result.events:
-            break
-        drafts = result.drafts
-        pairs = open_pairs(drafts, cb.pairs_around(result.changed, len(drafts)))
+    shape = cfg.dp_for(profile)
+    settings = dp.DPSettings(
+        cut_price=shape.cut_price, preferred_words=shape.preferred_words, sigma=shape.sigma,
+        max_words=cfg.max_context_words,
+    )
+    result = dp.best_cuts(p_change, sents.words, settings, forced, exempt)
+    run.pass2 = {
+        "settings": vars(settings), "forced": sorted(forced), "exempt": sorted(exempt),
+        "cuts": result.cuts, "score": round(result.score, 4),
+    }
+    drafts = cb.drafts_from_cuts(run.n, result.cuts)
     too_big = cb.oversized(drafts, sents.words, cfg.max_context_words)
     for round_no in range(1, SPLIT_ROUNDS + 1):
         if not too_big:
             break
         split = await ask_splits(book, sents, title, profile, drafts, too_big, run)
-        result = cb.apply_pass2(drafts, {}, split, p_change, th["join"], th["split"])
-        run.splits.append({"round": round_no, "drafts": [list(d) for d in drafts], "split": split, "events": result.events})
-        drafts = result.drafts
-        too_big = cb.oversized(drafts, sents.words, cfg.max_context_words) & result.changed
+        applied = cb.apply_splits(drafts, split, p_change, cfg.thresholds["split"])
+        run.splits.append({"round": round_no, "drafts": [list(d) for d in drafts], "split": split, "events": applied.events})
+        drafts = applied.drafts
+        too_big = cb.oversized(drafts, sents.words, cfg.max_context_words) & applied.changed
     run.stats.setdefault("pass2", PassStats()).seconds = round(time.perf_counter() - started, 2)
     return drafts
 
@@ -782,28 +696,24 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
 
     # Strong starts of a letter, flashback, dream or told story: where does each end?
     # (Haiku already gave the ends of the passages in refused windows.)
-    strength = list(p_change)  # how sure each cut is: pass 1, or the sentence-level end answer
+    strength = list(p_change)  # how likely each sentence starts a context: pass 1, or the sentence-level end answer
     starts = [c for c in cb.strong_starts(run.cuts, p_change, types, th["passage_start"]) if c not in haiku]
     ends = await ask_sentence_ends(book, sents, title, starts, run) if starts else {}
+    end_answers: dict[int, float] = {}
     for start, end in ends.items():
         if end is not None:
             run.end_cuts[start] = end
             option = str(run.sentence_listed[start].index(end) + 1)
+            end_answers[end] = max(end_answers.get(end, 0.0), run.sentence_end[start][option])
             strength[end] = max(strength[end], run.sentence_end[start][option])
-    cuts = cb.add_end_cuts(run.cuts, ends)
-    run.protected = [c for c in cuts if strength[c] >= th["protect"] or c in haiku]
-    drafts = await pass2(book, sents, title, profile, cb.drafts_from_cuts(run.n, cuts), set(run.protected), run)
-
-    embedded = {
-        a for a, _ in drafts
-        if a > 0 and run.change[a] and cb.change_type(run.change[a]) == cb.EMBED_START
-    }
-    drafts, run.merge_small = cb.merge_small(drafts, sents.words, strength, embedded, cfg.min_context_words)
-    run.contexts = drafts
+    forced, exempt = cb.protected_cuts(run.cuts, p_change, types, end_answers, th["protect"], haiku)
+    run.protected = sorted(forced)
+    drafts = run.contexts = await pass2(book, sents, title, profile, strength, forced, exempt, run)
 
     await pass3(book, sents, title, profile, drafts, run)
     embedded_th = th.get("embedded_kind", 0.5)
-    nest, run.reconcile = cb.reconcile_nest(run.nest, run.kind, embedded_th)
+    begins = [bool(run.change[a]) and cb.change_type(run.change[a]) == cb.EMBED_START for a, _ in drafts]
+    nest, run.reconcile = cb.reconcile_nest(run.nest, run.kind, embedded_th, run.voice, th.get("voice", 0.5), begins)
     starts = cb.passages(nest)
     await ask_ends(book, sents, title, drafts, starts, run)
     is_embedded = [cb.embedded_kind(k, embedded_th) is not None for k in run.kind]
@@ -874,7 +784,7 @@ def run_json(run: ContextRun, sents: Sentences) -> dict:
     tree = run.tree
     folded = run.folded
     return {
-        "version": 2,
+        "version": 3,
         "sentences": sents.ids,
         "windows": run.windows,
         "pass1": {
@@ -888,7 +798,6 @@ def run_json(run: ContextRun, sents: Sentences) -> dict:
         },
         "pass2": run.pass2,
         "splits": run.splits,
-        "merge_small": run.merge_small,
         "pass3": {
             "contexts": [list(c) for c in run.contexts],
             "nest": run.nest,

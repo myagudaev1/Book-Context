@@ -26,26 +26,35 @@ Engine = Literal["claude", "gemini_hybrid"]
 Segmenter = Literal["haiku", "decision"]
 
 
+class DPProfile(BaseModel):
+    """Pass 2 dynamic programming for one group of profiles (dp_segmenter.py)."""
+
+    cut_price: float = 0.0  # subtracted per cut: higher means fewer contexts
+    preferred_words: float = 450  # the length score peaks here
+    sigma: float = 0.8  # width of the log-normal length score
+
+
 class SegmenterConfig(BaseModel):
     """Settings of the decision segmenter (engine gemini_hybrid, segmenter decision)."""
 
     window_tokens: int = 6000  # text each pass-1 window owns
     context_tokens: int = 300  # read-only text shown before and after a window
-    group_tokens: int = 6000  # text per pass-2 / pass-3 call
-    pass2_rounds: int = 1  # join rounds; later rounds re-ask only around their joins
-    join_chain: bool = False  # true: every pair above `join` joins in a round, so runs of drafts chain
+    group_tokens: int = 6000  # text per pass-3 call (and per split check)
     peak_radius: int = 3  # pass 1: a cut must be the strongest change this many sentences on each side
     min_cut_gap: int = 4  # pass 1: at least this many sentences between cuts (embedded passages excepted)
-    excerpt_tokens: int = 400  # pass 2 rounds after the first show longer drafts as their first and last ~400 tokens
     sentence_end_options: int = 10  # sentences offered by the sentence-level passage-end question
     describe_tokens: int = 2000  # text per Haiku describe call
-    min_context_words: int = 60
-    max_context_words: int = 2500
+    max_context_words: int = 2500  # pass 2 hard cap; shorter embedded passages become one context in pass 3
+    # Pass 2 (dynamic programming), by profile group: "expository", and "fiction" for every other profile.
+    dp: dict[str, DPProfile] = {"fiction": DPProfile(), "expository": DPProfile(preferred_words=350)}
     thresholds: dict[str, float] = {
-        "candidate": 0.3, "join": 0.7, "protect": 0.9, "split": 0.5, "voice": 0.5, "embedded_kind": 0.5,
+        "candidate": 0.3, "protect": 0.9, "split": 0.5, "voice": 0.5, "embedded_kind": 0.5,
         "returns": 0.3, "passage_start": 0.9,
     }
     prompt_versions: dict[str, str] = {}  # extra prompts, used and hashed only with segmenter decision
+
+    def dp_for(self, profile: str) -> DPProfile:
+        return self.dp["expository" if profile == "expository" else "fiction"]
 
 
 class DecisionConfig(BaseModel):

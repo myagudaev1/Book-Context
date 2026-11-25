@@ -14,9 +14,30 @@ from backend.schemas import Section
 from backend.tests import decision_fakes as fakes
 
 
+TOY_WORDS = 135  # the test books' scenes: 3 paragraphs of 5 sentences of 9 words
+
+
+def toy_config(**settings):
+    """The real config with pass-2 lengths sized for the toy books (the real
+    preferred lengths of 350 to 450 words would merge their 135-word scenes)."""
+    cfg = config.load_config().model_copy(deep=True)
+    for shape in cfg.segmenter_settings.dp.values():
+        shape.preferred_words = TOY_WORDS
+    for key, value in settings.items():
+        setattr(cfg.segmenter_settings, key, value)
+    return cfg
+
+
+def use_config(monkeypatch, **settings):
+    cfg = toy_config(**settings)
+    monkeypatch.setattr(seg, "load_config", lambda: cfg)
+    return cfg
+
+
 @pytest.fixture(autouse=True)
 def decision_segmenter(monkeypatch):
     monkeypatch.setattr(tokens, "_encoder", lambda: None)
+    use_config(monkeypatch)
     with use_engine("gemini_hybrid"), use_segmenter("decision"):
         yield
 
@@ -108,7 +129,8 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
     numbered = book(12, 5)  # 60 sentences, 9 words each
     run = asyncio.run(seg.segment(numbered, "Test", "narrative_fiction"))
     stages = [c["stage"] for c in calls]
-    assert stages.count("seg_pass1") >= 1 and "seg_pass2" in stages and "seg_pass3" in stages
+    assert stages.count("seg_pass1") >= 1 and "seg_pass3" in stages
+    assert "seg_pass2" not in stages  # pass 2 is dynamic programming: no model call
     assert stages.count("seg_ends") == 1  # one strong passage start (P0010.S1)
     assert run.end_cuts == {45: 50} and run.protected == [45, 50]
     # Pass 1 asked one question for every sentence but the first, each naming its sentence.
@@ -128,36 +150,39 @@ def test_segment_end_to_end_with_a_flashback(monkeypatch):
     assert [e["op"] for e in run.tree.events] == ["end", "resume"]
     data = seg.run_json(run, seg.Sentences.of(numbered))
     assert len(data["pass1"]["change"]) == 60 and data["pass1"]["change"][0] == {}
-    assert data["pass2"][0]["events"] == []
+    assert data["pass2"]["cuts"] == [15, 30, 45, 50] and data["pass2"]["forced"] == [45, 50]
+    assert data["pass2"]["exempt"] == [45] and data["pass2"]["settings"]["preferred_words"] == TOY_WORDS
     assert set(data["stats"]) == {"pass1", "ends", "pass2", "pass3"}
     assert data["pass1"]["end_cuts"] == {"45": 50} and data["pass1"]["protected"] == [45, 50]
     assert "Line 1" not in str({k: v for k, v in data.items() if k != "sentences"})  # no book text stored
 
 
-def test_pass2_joins_a_wrong_cut_and_asks_again_only_around_it(monkeypatch):
-    # Drafts: D1 P0001-P0003, D2 P0004-P0006, D3 P0007-P0009, D4 P0010, D5 P0011-P0012.
+def test_pass2_drops_a_weak_cut_that_would_leave_short_contexts(monkeypatch):
     def answer2(q, shared):
-        if q.key.startswith("j"):  # only the first D1 + D2 is one context
-            return 0.9 if "D1 and draft D2" in q.text and "D1 (sentences P0001.S1 to P0003.S5)" in shared else 0.1
+        if q.key.startswith("c") and cur_of(q) == "P0002.S3":
+            return fakes.choice(q, "action", 0.4, second="same", p2=0.55)  # a 0.45 candidate inside D1
         return answer(q, shared)
 
     calls = fakes.install(monkeypatch, answer2)
-    cfg = config.load_config().model_copy(deep=True)
-    cfg.segmenter_settings.pass2_rounds = 2
-    monkeypatch.setattr(seg, "load_config", lambda: cfg)
     run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
-    rounds = [[q.key for q in c["questions"]] for c in calls if c["stage"] == "seg_pass2"]
-    # Round 1: every pair except the two across protected cuts (P0010.S1 and P0011.S1).
-    assert sorted(k for r in rounds[:-1] for k in r) == ["j0", "j1"]
-    assert rounds[-1] == ["j0"]  # round 2: only the merged draft and its neighbour
-    last = [c["input"] for c in calls if c["stage"] == "seg_pass2"][-1]
-    assert "P0010.S1" not in last  # drafts away from the join are not shown again
-    assert [sum(e["op"] == "join" for e in r["events"]) for r in run.pass2] == [1, 0]
-    assert run.contexts[0] == (0, 29)
-    assert run.splits == []  # nothing is over max_context_words, so no split question
+    assert 7 in run.cuts  # pass 1 proposed it ...
+    assert 7 not in run.pass2["cuts"] and run.contexts[0] == (0, 14)  # ... pass 2 keeps the scene whole
+    assert not [c for c in calls if c["stage"] == "seg_pass2"]
 
 
-def test_pass1_and_pass2_carry_the_rule_and_a_one_line_anchor(monkeypatch):
+def test_pass2_cut_price_and_length_change_the_number_of_contexts(monkeypatch):
+    fakes.install(monkeypatch, answer)
+    cfg = use_config(monkeypatch)
+    cfg.segmenter_settings.dp["fiction"].preferred_words = 400
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    assert run.pass2["cuts"] == [45, 50]  # longer contexts preferred: only the forced flashback cuts stay
+    cfg.segmenter_settings.dp["fiction"].preferred_words = TOY_WORDS
+    cfg.segmenter_settings.dp["fiction"].cut_price = 3
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    assert run.pass2["cuts"] == [45, 50]  # an expensive cut: the same
+
+
+def test_pass1_carries_the_rule_and_a_one_line_anchor(monkeypatch):
     calls = fakes.install(monkeypatch, answer)
     asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
     words = seg._words("narrative_fiction")
@@ -172,15 +197,18 @@ def test_pass1_and_pass2_carry_the_rule_and_a_one_line_anchor(monkeypatch):
     assert q3.count("v") == 4  # one voice question per context start (5 contexts)
 
 
-def test_split_check_only_for_oversized_drafts(monkeypatch):
+def test_split_fallback_only_for_a_draft_still_over_the_cap(monkeypatch):
     calls = fakes.install(monkeypatch, answer)
-    cfg = config.load_config().model_copy(deep=True)
-    cfg.segmenter_settings.max_context_words = 120  # D1 to D3 have 135 words, D4 and D5 fewer
-    monkeypatch.setattr(seg, "load_config", lambda: cfg)
+    use_config(monkeypatch, max_context_words=300)
     run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
-    split_keys = sorted(q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"] if q.key.startswith("s"))
-    assert split_keys == ["s0", "s1", "s2"]
-    assert len(run.splits) == 1 and run.splits[0]["events"] == []
+    assert not [c for c in calls if c["stage"] == "seg_pass2"] and run.splits == []  # the DP respects the cap
+    # A draft over the cap (here: a DP result made to ignore it) gets the split question.
+    monkeypatch.setattr(seg.dp, "best_cuts", lambda *a, **k: seg.dp.DPResult(cuts=[45, 50], score=0.0))
+    calls.clear()
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    split_keys = [q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"]]
+    assert split_keys == ["s0"]  # D1 has 405 words
+    assert len(run.splits) == 1 and run.splits[0]["events"] == []  # the fake answer never splits
 
 
 def test_passage_end_question_offers_the_next_contexts_and_later(monkeypatch):
@@ -211,13 +239,7 @@ def refuse_blocked_text(monkeypatch, answerer=None):
 
 def small_windows(monkeypatch, **settings):
     """Windows of two paragraphs (window 2 = P0003.S1 to P0004.S5), one sentence of context."""
-    cfg = config.load_config().model_copy(deep=True)
-    cfg.segmenter_settings.window_tokens = 200
-    cfg.segmenter_settings.context_tokens = 20
-    cfg.segmenter_settings.min_context_words = 10
-    for key, value in settings.items():
-        setattr(cfg.segmenter_settings, key, value)
-    monkeypatch.setattr(seg, "load_config", lambda: cfg)
+    use_config(monkeypatch, window_tokens=200, context_tokens=20, **settings)
 
 
 def haiku_reply(segments):
@@ -358,27 +380,14 @@ def test_a_sure_sentence_end_becomes_a_protected_cut(monkeypatch):
             return answer(q, shared)
         return answer3
 
-    calls = fakes.install(monkeypatch, answer_end(0.95))
+    fakes.install(monkeypatch, answer_end(0.95))
     run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
     assert run.cuts == [15, 30, 45] and run.end_cuts == {45: 48} and run.protected == [45, 48]
-    asked = sorted(q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"])
-    assert asked == ["j0", "j1"]  # never across P0010.S1 or the new cut at P0010.S4
-    assert run.contexts[3] == (45, 47)  # 27 words, kept: a passage start is never merged away
-    calls.clear()
-    fakes.install(monkeypatch, answer_end(0.6), calls)
+    assert run.contexts[3] == (45, 47)  # 27 words, kept: forced, and a passage start may be short
+    fakes.install(monkeypatch, answer_end(0.6))
     run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
-    assert run.end_cuts == {45: 48} and run.protected == [45]  # placed, but not sure enough to protect
-    assert "j3" in [q.key for c in calls if c["stage"] == "seg_pass2" for q in c["questions"]]
-
-
-def test_join_chain_joins_a_run_of_drafts_in_one_round(monkeypatch):
-    def joins_all(q, shared):
-        return 0.9 if q.key.startswith("j") else answer(q, shared)
-
-    for chain, first in ((False, (0, 29)), (True, (0, 44))):
-        fakes.install(monkeypatch, joins_all)
-        cfg = config.load_config().model_copy(deep=True)
-        cfg.segmenter_settings.join_chain = chain
-        monkeypatch.setattr(seg, "load_config", lambda: cfg)
-        run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
-        assert run.contexts[0] == first
+    assert run.end_cuts == {45: 48} and run.protected == [45]  # placed, but not sure enough to force
+    assert 48 in run.pass2["cuts"]  # the answer is that sentence's probability in the DP: 0.6 still wins
+    fakes.install(monkeypatch, answer_end(0.2))
+    run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
+    assert 48 not in run.pass2["cuts"]  # a weak answer: the passage runs on

@@ -42,27 +42,29 @@ segmenter: decision
 segmenter_settings:
   window_tokens: 6000        # text each pass-1 window owns
   context_tokens: 300        # read-only text shown before and after each window
-  group_tokens: 6000         # text per pass-2 and pass-3 call
-  pass2_rounds: 1            # join rounds; later rounds re-ask only the pairs around their joins (policy B: 1)
-  join_chain: false          # true: in a round every pair above `join` joins, so runs of drafts chain into one
+  group_tokens: 6000         # text per pass-3 call (and per split check)
   peak_radius: 3             # pass 1: a cut is kept only if it is the strongest change within 3 sentences each side
   min_cut_gap: 4             # pass 1: at least 4 sentences between cuts (a short letter or flashback keeps both ends)
-  excerpt_tokens: 400        # pass 2 rounds after the first show long drafts as their first and last ~400 tokens
   sentence_end_options: 10   # sentences offered by the sentence-level passage-end question
   describe_tokens: 2000      # text per Haiku describe call (B2: Haiku writes the words of fixed contexts)
-  min_context_words: 60      # smaller contexts merge into a neighbour (embedded passages excepted)
-  max_context_words: 2500    # larger contexts get the pass 2 split check; shorter embedded passages become one context
+  max_context_words: 2500    # pass 2 hard cap (DP); shorter embedded passages become one context in pass 3
+  # Pass 2 is dynamic programming over the pass-1 probabilities (dp_segmenter.py):
+  # score = sum log p at cuts + sum log(1 - p) elsewhere
+  #       - (ln words - ln preferred_words)^2 / (2 sigma^2) per context - cut_price per cut.
+  # Provisional values, to be set from the offline grid.
+  dp:
+    fiction:     {cut_price: 0, preferred_words: 450, sigma: 0.8}
+    expository:  {cut_price: 0, preferred_words: 350, sigma: 0.8}
   thresholds:
     candidate: 0.3           # pass 1: probability of a change that proposes a cut
-    join: 0.7                # pass 2: two drafts are one context (policy B)
-    protect: 0.9             # pass 1: a cut this strong (or a sentence-level end this sure) is never joined away
-    split: 0.5               # pass 2: a draft holds more than one context
+    protect: 0.9             # an embedded start or end (pass 1) or a sentence-level passage end this sure is a forced cut
+    split: 0.5               # split fallback: a draft still over the cap holds more than one context
     voice: 0.5               # pass 3: a different narrator begins
     embedded_kind: 0.5       # pass 3: a letter, flashback, dream or told story counts as inside
     passage_start: 0.9       # pass 1: an embed_start cut this strong gets a sentence-level end question
     returns: 0.3             # pass 3: ask which earlier context a passage returns to
   prompt_versions:           # used and hashed only with segmenter decision
-    decision_contexts: v3
+    decision_contexts: v4
     describe_segments: v1
 decision:
   model: gemini-decision-1

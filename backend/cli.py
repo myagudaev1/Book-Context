@@ -465,10 +465,15 @@ def print_segment_summary(data: dict) -> None:
         print(f"pass 1:       {p1['candidates']} candidates, {len(p1['cuts'])} cuts at local peaks; "
               f"passage ends asked {len(p1.get('sentence_listed', {}))}, placed {len(p1.get('end_cuts', {}))}; "
               f"protected cuts {len(p1.get('protected', []))}")
-        joins = [sum(e["op"] == "join" for e in r["events"]) for r in data["pass2"]]
         splits = sum(e["op"] == "split" for r in data.get("splits", []) for e in r["events"])
-        print(f"pass 2:       drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
-              f"joins per round {joins}; splits {splits}; small merges {len(data['merge_small'])}")
+        if data["version"] >= 3:
+            dp = data["pass2"]
+            print(f"pass 2:       dynamic programming {dp['settings']}; {len(dp['cuts'])} cuts "
+                  f"({len(dp['forced'])} forced); fallback splits {splits}")
+        else:
+            joins = [sum(e["op"] == "join" for e in r["events"]) for r in data["pass2"]]
+            print(f"pass 2:       drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
+                  f"joins per round {joins}; splits {splits}; small merges {len(data['merge_small'])}")
         p3 = data["pass3"]
         folds = [e for e in (p3.get("folded") or {}).get("events", []) if e["op"] == "fold"]
         print(f"pass 3:       {len(p3['contexts'])} contexts; reconciled {len(p3['reconcile'])}; "

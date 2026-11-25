@@ -3,14 +3,14 @@
 Pure functions: no model calls, no I/O. Sentences are addressed by their index
 in reading order (0 .. n-1); ranges are inclusive (start, end).
 
-    pass 1 answers -> draft cuts at local peaks (`peak_cuts`, `drafts_from_cuts`)
-    pass 2 answers -> join rounds (`join_round`, `pairs_around`), splits of
-                      oversized drafts (`apply_pass2`), size guards (`merge_small`)
+    pass 1 answers -> cuts at local peaks (`peak_cuts`), protected cuts
+                      (`protected_cuts`); pass 2 is dp_segmenter.py
+    pass 2 fallback -> split of a draft still over the cap (`apply_splits`)
     pass 3 answers -> embedded passages (`reconcile_nest`, `resolve_ends`,
                       `fold_passages`), nesting tree and frames (`build_tree`)
 
-The decision about where a context starts is made on whole drafts in pass 2,
-pass 1 only proposes candidates. The tree enforces the maximum depth itself:
+Where a context starts is decided in pass 2 by dynamic programming over the
+pass-1 probabilities. The tree enforces the maximum depth itself:
 a level beyond 3 becomes a sibling and a warning, never an error.
 """
 
@@ -104,11 +104,6 @@ def sentence_ends(answers: dict[int, dict[str, float]], listed: dict[int, list[i
     return out
 
 
-def add_end_cuts(cuts: list[int], ends: dict[int, int | None]) -> list[int]:
-    """The cuts plus the sentences where passages end."""
-    return sorted(set(cuts) | {e for e in ends.values() if e is not None})
-
-
 def drafts_from_cuts(n: int, cuts: list[int]) -> list[Range]:
     starts = [0, *sorted({c for c in cuts if 0 < c < n})]
     ends = [s - 1 for s in starts[1:]] + [n - 1]
@@ -118,47 +113,32 @@ def drafts_from_cuts(n: int, cuts: list[int]) -> list[Range]:
 # ---------- pass 2 ----------
 
 
+def protected_cuts(
+    cuts: list[int],
+    p_change: list[float],
+    types: list[str],
+    end_answers: dict[int, float],
+    protect: float,
+    extra: set[int] | None = None,
+) -> tuple[set[int], set[int]]:
+    """The cuts pass 2 must keep: a pass-1 cut where an embedded passage starts
+    or ends with probability `protect` or more, a passage end from the
+    sentence-level question answered with `protect` or more (`end_answers`:
+    sentence -> probability), and `extra` (Haiku's cuts in refused windows).
+    Returns (forced, exempt); exempt are the forced embedded starts, whose
+    contexts may be short."""
+    forced = {c for c in cuts if types[c] in (EMBED_START, EMBED_END) and p_change[c] >= protect}
+    forced |= {e for e, p in end_answers.items() if p >= protect}
+    forced |= set(extra or ())
+    exempt = {c for c in forced if types[c] == EMBED_START}
+    return forced, exempt
+
+
 @dataclass
 class Pass2Result:
     drafts: list[Range]
     changed: set[int]  # indexes into `drafts` of pieces made by this round (to check again)
     events: list[dict] = field(default_factory=list)
-
-
-def join_round(drafts: list[Range], p_same: dict[int, float], join: float, chain: bool = False) -> Pass2Result:
-    """One join round. `p_same[k]`: drafts k and k+1 are one context (only the
-    pairs asked this round). Without `chain`, pairs above `join` are joined
-    from the most probable down and a draft joins at most once per round, so
-    separate pairwise answers never chain a long run of drafts into one. With
-    `chain`, every pair above `join` joins and runs of drafts become one.
-    `changed` holds the merged drafts, whose neighbouring pairs a next round
-    asks again."""
-    above = {k for k, p in p_same.items() if p > join}
-    if chain:
-        joined = above
-    else:
-        joined, used = set(), set()
-        for k in sorted(above, key=lambda k: (-p_same[k], k)):
-            if k in used or k + 1 in used:
-                continue
-            joined.add(k)
-            used |= {k, k + 1}
-    events: list[dict] = []
-    out: list[Range] = []
-    changed: set[int] = set()
-    for k, draft in enumerate(drafts):
-        if k - 1 in joined:  # this draft continues the one before
-            events.append({"op": "join", "ranges": [list(drafts[k - 1]), list(draft)], "p": round(p_same[k - 1], 4)})
-            out[-1] = (out[-1][0], draft[1])
-            changed.add(len(out) - 1)
-            continue
-        out.append(draft)
-    return Pass2Result(out, changed, events)
-
-
-def pairs_around(changed: set[int], n_drafts: int) -> set[int]:
-    """The neighbouring pairs (k, k+1) that touch a changed draft."""
-    return {k for c in changed for k in (c - 1, c) if 0 <= k < n_drafts - 1}
 
 
 def split_point(draft: Range, p_change: list[float]) -> int | None:
@@ -170,45 +150,20 @@ def split_point(draft: Range, p_change: list[float]) -> int | None:
     return max(inner, key=lambda i: (p_change[i], -i))
 
 
-def apply_pass2(
-    drafts: list[Range],
-    p_same: dict[int, float],
-    p_split: dict[int, float],
-    p_change: list[float],
-    join: float,
-    split: float,
-) -> Pass2Result:
-    """One round. `p_same[k]`: drafts k and k+1 are one context; `p_split[k]`:
-    draft k holds more than one. A split draft is cut at its strongest pass-1
-    candidate and takes no join this round (its halves are asked again next
-    round). Neighbours above the join threshold become one draft; joins chain."""
+def apply_splits(drafts: list[Range], p_split: dict[int, float], p_change: list[float], split: float) -> Pass2Result:
+    """The split fallback: a draft whose `p_split` is above `split` is cut at
+    its strongest pass-1 candidate. `changed` holds the new halves."""
     events: list[dict] = []
-    # (range, original draft index or None if made by a split)
-    pieces: list[tuple[Range, int | None]] = []
+    out: list[Range] = []
+    changed: set[int] = set()
     for k, draft in enumerate(drafts):
         at = split_point(draft, p_change) if p_split.get(k, 0.0) > split else None
         if at is None:
-            pieces.append((draft, k))
+            out.append(draft)
             continue
         events.append({"op": "split", "range": list(draft), "at": at, "p": round(p_split[k], 4)})
-        pieces += [((draft[0], at - 1), None), ((at, draft[1]), None)]
-
-    out: list[Range] = []
-    changed: set[int] = set()
-    last_origin: int | None = None
-    for rng, origin in pieces:
-        if out and origin is not None and last_origin is not None and origin == last_origin + 1:
-            p = p_same.get(last_origin, 0.0)
-            if p > join:
-                events.append({"op": "join", "ranges": [list(drafts[last_origin]), list(drafts[origin])], "p": round(p, 4)})
-                out[-1] = (out[-1][0], rng[1])
-                changed.add(len(out) - 1)
-                last_origin = origin
-                continue
-        out.append(rng)
-        if origin is None:
-            changed.add(len(out) - 1)
-        last_origin = origin
+        out += [(draft[0], at - 1), (at, draft[1])]
+        changed |= {len(out) - 2, len(out) - 1}
     return Pass2Result(out, changed, events)
 
 
@@ -217,38 +172,6 @@ def apply_pass2(
 
 def words_in(rng: Range, words: list[int]) -> int:
     return sum(words[rng[0] : rng[1] + 1])
-
-
-def merge_small(
-    drafts: list[Range],
-    words: list[int],
-    p_change: list[float],
-    embedded: set[int],
-    min_words: int,
-) -> tuple[list[Range], list[dict]]:
-    """Merge drafts under `min_words` into the neighbour they most likely share
-    a context with: the side whose boundary has the lower pass-1 change
-    probability. Drafts that start an embedded passage (`embedded`: their first
-    sentence index) may be one sentence long and are left alone."""
-    drafts = list(drafts)
-    events: list[dict] = []
-    while len(drafts) > 1:
-        small = [
-            k for k, d in enumerate(drafts)
-            if words_in(d, words) < min_words and d[0] not in embedded
-        ]
-        if not small:
-            break
-        k = min(small, key=lambda k: (words_in(drafts[k], words), k))
-        before = p_change[drafts[k][0]] if k > 0 else None  # boundary with the previous draft
-        after = p_change[drafts[k + 1][0]] if k + 1 < len(drafts) else None
-        into_previous = after is None or (before is not None and before <= after)
-        other = k - 1 if into_previous else k + 1
-        a, b = sorted((k, other))
-        merged = (drafts[a][0], drafts[b][1])
-        events.append({"op": "merge_small", "range": list(drafts[k]), "into": list(drafts[other])})
-        drafts[a : b + 1] = [merged]
-    return drafts, events
 
 
 def oversized(drafts: list[Range], words: list[int], max_words: int) -> set[int]:
@@ -268,12 +191,27 @@ def embedded_kind(kind: dict[str, float], threshold: float) -> str | None:
 
 
 def reconcile_nest(
-    nest: list[dict[str, float]], kinds: list[dict[str, float]], threshold: float
+    nest: list[dict[str, float]],
+    kinds: list[dict[str, float]],
+    threshold: float,
+    voice: list[float] | None = None,
+    voice_threshold: float = 0.5,
+    embed_start: list[bool] | None = None,
 ) -> tuple[list[dict[str, float]], list[dict]]:
     """Make `nest` agree with `kind`. A letter, flashback, dream or told story
     (kind above `threshold`) that `nest` calls a continuation counts as inside,
     unless the context before is already the same kind of passage: then it is
-    the next part of that passage, and an "inside" there is one too."""
+    the next part of that passage, and an "inside" there is one too.
+
+    A told story needs a second sign before it is forced inside: a different
+    narrator starts there (`voice[i]` at `voice_threshold` or more), or pass 1
+    saw an embedded passage begin at its first sentence (`embed_start[i]`).
+    In a book that is itself a told tale (Frankenstein is Victor's story to
+    Walton) the kind question calls the narrator's ordinary scenes "a story
+    within a story"; forcing those inside nested whole stretches of the book
+    under one earlier scene. A story told in dialogue (Holmes's account of the
+    wedding) keeps its pass-1 sign. Without `voice` the rule is as for the
+    other kinds."""
     out = [dict(p) for p in nest]
     events: list[dict] = []
     for i in range(1, len(nest)):
@@ -282,6 +220,14 @@ def reconcile_nest(
             continue
         before = embedded_kind(kinds[i - 1], threshold)
         said = top(nest[i])
+        if before is None and said == "continues" and mine == "story_within_story" and voice is not None:
+            new_voice = i < len(voice) and voice[i] >= voice_threshold
+            passage_begins = embed_start is not None and i < len(embed_start) and embed_start[i]
+            if not (new_voice or passage_begins):
+                events.append(
+                    {"op": "keep_continues", "context": i, "kind": mine, "p_kind": kinds[i][mine], "voice": voice[i]}
+                )
+                continue
         if before is None and said == "continues":
             out[i] = dict(INSIDE)
             events.append({"op": "reconcile", "context": i, "to": "inside", "kind": mine, "p_kind": kinds[i][mine]})

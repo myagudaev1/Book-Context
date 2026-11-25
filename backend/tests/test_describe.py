@@ -171,6 +171,14 @@ def test_frames_come_from_the_segmenter_tree():
 
 # ---------- the full pipeline with segmenter decision ----------
 
+
+def story_sized_dp(monkeypatch):
+    """The toy story has 288 words in 4 scenes: pass 2 prefers 72-word contexts here."""
+    cfg = run_module.load_config().model_copy(deep=True)
+    for shape in cfg.segmenter_settings.dp.values():
+        shape.preferred_words = 72
+    monkeypatch.setattr(run_module.segmenter, "load_config", lambda: cfg)
+
 CUT_AT = {"P0007.S1": 0.8, "P0013.S1": 0.95, "P0019.S1": 0.95}  # joinable, protected, protected
 
 
@@ -210,6 +218,7 @@ async def pipeline_call(stage, role, messages, schema):
 
 def test_full_pipeline_with_the_decision_segmenter(tmp_path, monkeypatch):
     monkeypatch.setattr(run_module.segmenter, "MIN_WORDS_PER_CONTEXT", 50)  # the toy story has 72 words per context
+    story_sized_dp(monkeypatch)
     monkeypatch.setattr(run_module, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(llm, "call", pipeline_call)
     decisions = fakes.install(monkeypatch, pipeline_answer)
@@ -220,7 +229,7 @@ def test_full_pipeline_with_the_decision_segmenter(tmp_path, monkeypatch):
 
     assert list(dict.fromkeys(stages)) == ["ingesting", "profiling", "extracting", "merging", "storylines", "trailer", "done"]
     used = [d["stage"] for d in decisions]
-    assert {"seg_pass1", "seg_pass2", "seg_pass3"} <= set(used) and "extract" not in used
+    assert {"seg_pass1", "seg_pass3"} <= set(used) and "seg_pass2" not in used and "extract" not in used
     real = [s for s in book.segments if not s.synthetic]
     assert [s.start for s in real] == ["P0001.S1", "P0007.S1", "P0013.S1", "P0019.S1"]
     assert used.count("label") == len(real)
@@ -231,7 +240,7 @@ def test_full_pipeline_with_the_decision_segmenter(tmp_path, monkeypatch):
     assert set(book.stats.seconds_by_stage) == {
         "ingesting", "profiling", "extracting", "segmenting", "labelling", "merging", "storylines", "trailer"
     }
-    assert book.versions.prompt_versions["decision_contexts"] == "v3"
+    assert book.versions.prompt_versions["decision_contexts"] == "v4"
     assert book.versions.prompt_versions["describe_segments"] == "v1"
     sha = run_module.file_sha256(path)
     assert (run_module.CACHE_DIR / f"{sha}_{prompts_hash()}.json").exists()
@@ -290,6 +299,7 @@ def test_failed_segmenter_falls_back_to_the_haiku_segmenter(tmp_path, monkeypatc
 
 
 def test_too_many_contexts_for_the_words_falls_back_to_the_haiku_segmenter(tmp_path, monkeypatch):
+    story_sized_dp(monkeypatch)
     _, book, claude_stages = run_with_fallback(tmp_path, monkeypatch, pipeline_answer)
     reason = "4 contexts for 288 words, more than one per 80 words on average"
     assert book.stats.segmenter_fallback == reason and "extract" in claude_stages
@@ -297,6 +307,7 @@ def test_too_many_contexts_for_the_words_falls_back_to_the_haiku_segmenter(tmp_p
 
 def test_a_usable_segmenter_result_records_no_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(run_module.segmenter, "MIN_WORDS_PER_CONTEXT", 50)
+    story_sized_dp(monkeypatch)
     _, book, claude_stages = run_with_fallback(tmp_path, monkeypatch, pipeline_answer)
     assert book.stats.segmenter_fallback is None and "segmenter" not in book.stats.fallbacks
     assert "extract" not in claude_stages

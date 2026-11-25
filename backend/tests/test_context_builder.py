@@ -1,19 +1,17 @@
 """The decision segmenter's context builder, with made-up probabilities. No model calls."""
 
 from backend.pipeline.context_builder import (
-    apply_pass2,
+    apply_splits,
     build_tree,
     cuts_from_pass1,
     depth,
     drafts_from_cuts,
     fold_passages,
-    join_round,
-    merge_small,
     open_contexts,
     oversized,
-    pairs_around,
     passages,
     peak_cuts,
+    protected_cuts,
     reconcile_nest,
     resolve_ends,
 )
@@ -94,35 +92,27 @@ def test_returns_offers_ancestors_then_frame_anchors():
     assert open_contexts(t.nodes, frames, 3) == [2, 0]
 
 
-def test_a_wrong_pass1_cut_is_joined_by_pass2_and_a_missed_one_split():
+def test_split_fallback_cuts_at_the_strongest_pass1_candidate():
     words = [10] * 40
     p = p_change_with(40, {10, 20, 30})
-    p[25] = 0.25  # a real change pass 1 scored below the threshold
+    p[25] = 0.25  # a real change pass 1 scored low
     drafts = drafts_from_cuts(40, cuts_from_pass1(p, 0.3))
     assert drafts == [(0, 9), (10, 19), (20, 29), (30, 39)]
-    result = apply_pass2(drafts, p_same={0: 0.9, 1: 0.1, 2: 0.2}, p_split={2: 0.8}, p_change=p, join=0.5, split=0.5)
-    assert result.drafts == [(0, 19), (20, 24), (25, 29), (30, 39)]
-    assert result.changed == {0, 1, 2}  # asked again in round 2
-    assert [e["op"] for e in result.events] == ["split", "join"]
-    assert oversized(result.drafts, words, 150) == {0}  # 200 words; the others are 50 to 100
+    result = apply_splits(drafts, {2: 0.8, 1: 0.2}, p, split=0.5)
+    assert result.drafts == [(0, 9), (10, 19), (20, 24), (25, 29), (30, 39)]
+    assert result.changed == {2, 3} and [e["op"] for e in result.events] == ["split"]
+    assert oversized(result.drafts, words, 90) == {0, 1, 4}  # 100 words each; the halves have 50
 
 
-def test_joins_chain_and_a_split_draft_takes_no_join():
-    drafts = [(0, 4), (5, 9), (10, 14), (15, 19)]
-    p = [0.0] * 20
-    p[12] = 0.4
-    result = apply_pass2(drafts, {0: 0.9, 1: 0.9, 2: 0.9}, {2: 0.9}, p, 0.5, 0.5)
-    assert result.drafts == [(0, 9), (10, 11), (12, 14), (15, 19)]  # 0+1 joined; 2 split, so no 1+2 or 2+3
-
-
-def test_small_contexts_merge_into_the_likelier_neighbour_but_embedded_ones_stay():
-    words = [10] * 30
+def test_protected_cuts_are_strong_embedded_starts_and_ends_and_sure_passage_ends():
     p = [0.0] * 30
-    p[10], p[12], p[20] = 0.9, 0.4, 0.9  # (10, 11) is 20 words; its end boundary is weaker
-    drafts, events = merge_small([(0, 9), (10, 11), (12, 19), (20, 29)], words, p, embedded=set(), min_words=60)
-    assert drafts == [(0, 9), (10, 19), (20, 29)] and events[0]["op"] == "merge_small"
-    kept, _ = merge_small([(0, 9), (10, 11), (12, 19), (20, 29)], words, p, embedded={10}, min_words=60)
-    assert kept == [(0, 9), (10, 11), (12, 19), (20, 29)]
+    types = ["same"] * 30
+    p[5], types[5] = 0.95, "embed_start"
+    p[7], types[7] = 0.92, "embed_end"
+    p[12], types[12] = 0.85, "embed_start"  # not sure enough
+    p[20], types[20] = 0.99, "place"  # sure, but not a passage: the DP decides
+    forced, exempt = protected_cuts([5, 7, 12, 20], p, types, {9: 0.95, 15: 0.6}, 0.9, extra={25})
+    assert forced == {5, 7, 9, 25} and exempt == {5}
 
 
 def test_depth_over_3_becomes_a_sibling_with_a_warning():
@@ -176,17 +166,6 @@ def test_a_one_sentence_letter_keeps_its_start_and_its_end():
     assert peak_cuts(p, ["action"] * 20, 0.3) == [10]  # without the types, one cut swallows the other
 
 
-def test_join_round_joins_the_strongest_pair_first_and_never_chains():
-    drafts = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24)]
-    result = join_round(drafts, {0: 0.9, 1: 0.95, 2: 0.6, 3: 0.7}, join=0.5)
-    # 1+2 first (0.95); 0+1 and 2+3 touch it; 3+4 is free (0.7)
-    assert result.drafts == [(0, 4), (5, 14), (15, 24)]
-    assert result.changed == {1, 2}
-    assert [e["p"] for e in result.events] == [0.95, 0.7]
-    assert pairs_around(result.changed, len(result.drafts)) == {0, 1}
-    assert join_round(drafts, {0: 0.4}, join=0.5).events == []
-
-
 def test_reconcile_makes_a_told_story_inside_once():
     nest = [{}, C, C, C, I, C]
     kinds = [SCENE, SCENE, STORY, STORY, STORY, SCENE]
@@ -196,6 +175,27 @@ def test_reconcile_makes_a_told_story_inside_once():
     assert [(e["context"], e["to"]) for e in events] == [(2, "inside"), (4, "continues")]
     weak = [SCENE, SCENE, {"story_within_story": 0.45, "scene": 0.55}, SCENE, SCENE, SCENE]
     assert reconcile_nest(nest, weak, 0.5)[1] == []
+
+
+def test_a_told_story_needs_a_new_narrator_or_a_pass1_passage_start():
+    """Frankenstein: the kind question called Victor's own scenes told stories,
+    nest said continues (about 1.0), the narrator did not change and pass 1
+    saw a change of time. Forcing them inside nested later scenes under an
+    earlier one. A story told in dialogue keeps its pass-1 passage start."""
+    nest = [{}, C, C, C]
+    kinds = [SCENE, STORY, SCENE, STORY]
+    same_voice = [0.0, 0.04, 0.0, 0.03]
+    out, events = reconcile_nest(nest, kinds, 0.5, same_voice, 0.5, [False, False, False, False])
+    assert passages(out) == [] and [e["op"] for e in events] == ["keep_continues", "keep_continues"]
+    # A different narrator starts at context 1; pass 1 saw a passage begin at context 3.
+    out, _ = reconcile_nest(nest, kinds, 0.5, [0.0, 0.8, 0.0, 0.03], 0.5, [False, False, False, True])
+    assert passages(out) == [1, 3]
+    # Letters, flashbacks and dreams need no second sign.
+    out, _ = reconcile_nest(nest, [SCENE, LETTER, SCENE, SCENE], 0.5, same_voice, 0.5, [False] * 4)
+    assert passages(out) == [1]
+    # A confident "inside" from the nest question itself is never overruled.
+    out, _ = reconcile_nest([{}, I, C, C], kinds, 0.5, same_voice, 0.5, [False] * 4)
+    assert passages(out) == [1]
 
 
 def test_resolve_ends_takes_the_answer_or_runs_on_through_embedded_contexts():
@@ -258,7 +258,7 @@ def test_a_told_story_in_parts_becomes_one_context_under_its_scene():
 
 
 def test_strong_starts_and_sentence_ends_add_the_end_cut():
-    from backend.pipeline.context_builder import add_end_cuts, sentence_ends, strong_starts
+    from backend.pipeline.context_builder import sentence_ends, strong_starts
 
     p = [0.0] * 40
     types = ["same"] * 40
@@ -270,12 +270,4 @@ def test_strong_starts_and_sentence_ends_add_the_end_cut():
     answers = {10: {"later": 0.1, "1": 0.8, "2": 0.1}, 25: {"later": 0.7, "3": 0.3}}
     ends = sentence_ends(answers, listed)
     assert ends == {10: 11, 25: None}  # option "1" is the first listed sentence
-    assert add_end_cuts([10, 20, 30], ends) == [10, 11, 20, 30]
     assert sentence_ends({}, {10: [11, 12]}) == {10: None}  # no answer: not placed
-
-
-def test_join_round_with_chain_joins_every_pair_above_the_threshold():
-    drafts = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24)]
-    result = join_round(drafts, {0: 0.9, 1: 0.95, 2: 0.6, 3: 0.7}, join=0.65, chain=True)
-    assert result.drafts == [(0, 14), (15, 24)]
-    assert result.changed == {0, 1} and len(result.events) == 3
