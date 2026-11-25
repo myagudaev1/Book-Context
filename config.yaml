@@ -21,7 +21,7 @@ prompt_versions:
 # claude:        every stage uses the Claude models above (the demo-v1 behaviour).
 # gemini_hybrid: closed-set classification goes to the Gemini Decisions API;
 #                Claude writes only the words (titles, summaries, names, trailer).
-engine: claude
+engine: gemini_hybrid
 # Parallel Claude calls with engine gemini_hybrid. Extraction time is the number
 # of waves times the slowest chunk, so the hybrid engine runs all chunks of a
 # normal book at once (a 75k-word book is about 30 chunks of 4,000 tokens). Measured account limits (Haiku and Sonnet): 5M input and

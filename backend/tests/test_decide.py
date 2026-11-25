@@ -236,9 +236,12 @@ def test_engine_claude_keeps_the_demo_v1_prompts_hash():
     assert config.active_prompt_versions("claude") == DEMO_V1_VERSIONS
 
 
-def test_default_engine_on_this_branch_is_claude():
-    assert config.load_config().engine == "claude"
-    assert config.prompts_hash() == DEMO_V1_HASH
+def test_default_engine_on_branch_phase_a_is_gemini_hybrid():
+    assert config.load_config().engine == "gemini_hybrid"
+    with config.use_engine(None):  # no override: config.yaml decides
+        assert config.prompts_hash() == "cd6f23ca"  # the key of the cached Phase A results
+    with config.use_engine("claude"):
+        assert config.prompts_hash() == DEMO_V1_HASH
 
 
 def test_hybrid_engine_has_its_own_hash_that_follows_decision_prompt_versions(monkeypatch):
@@ -252,6 +255,7 @@ def test_hybrid_engine_has_its_own_hash_that_follows_decision_prompt_versions(mo
         )
 
     monkeypatch.setattr(config, "load_config", lambda: fake_config({"decision_segment": "v1"}))
+    monkeypatch.setattr(config, "active_engine", lambda: config.load_config().engine)  # no test pin
     first = config.prompts_hash()
     assert first != DEMO_V1_HASH
     assert config.prompts_hash(engine="claude") == DEMO_V1_HASH
@@ -290,6 +294,7 @@ def test_build_question_from_a_prompt_file(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(config, "PROMPTS_DIR", tmp_path)
     monkeypatch.setattr(config, "load_config", lambda: fake_cfg)
+    monkeypatch.setattr(config, "active_engine", lambda: "gemini_hybrid")
     present = build_question("decision_demo", "present", "c1", name="Mara")
     assert present.kind == "yes_no" and present.text == "Is Mara physically present in the passage?"
     thread = build_question("decision_demo", "thread", "s1", options={"T1": "the search"}, segment="S1")

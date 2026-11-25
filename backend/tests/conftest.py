@@ -3,6 +3,16 @@
 import pytest
 
 from backend import llm
+from backend.config import use_engine
+
+
+@pytest.fixture(autouse=True)
+def engine_claude_unless_chosen():
+    """config.yaml on branch phase-a defaults to engine gemini_hybrid. A test
+    that does not choose an engine itself runs with engine claude, which is
+    what it was written for. test_decide checks the config default."""
+    with use_engine("claude"):
+        yield
 from backend.schemas import RawBook, RawParagraph
 
 
