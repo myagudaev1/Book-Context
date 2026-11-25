@@ -50,7 +50,7 @@ def answer(q, shared):
         "narrative_mode": "scene",
         "kind": "letter",
         "time_frame": "past",
-        "evidence": "P0001.S2",
+        "evidence": "2",  # the second sentence of the segment
         "c0_presence": "on_scene", "c0_role": "main", "c0_emotion": "fear",
         "c1_presence": "mentioned", "c1_role": "supporting", "c1_emotion": "sadness",
         "c2_presence": "absent", "c2_role": "supporting", "c2_emotion": "no_clear_emotion",
@@ -69,7 +69,7 @@ def test_one_decision_call_per_segment_with_self_contained_questions(monkeypatch
     run_labels([seg("c01-01"), seg("c01-02", start="P0002.S1", end="P0002.S1", characters=[])])
     assert len(calls) == 2 and {c["stage"] for c in calls} == {"label"}
     first = next(c for c in calls if len(c["questions"]) > 8)
-    assert "[P0001.S1] Mara opened the door." in first["input"] and "Passage title: The dark hall" in first["input"]
+    assert "[1] Mara opened the door." in first["input"] and "P0001" not in first["input"] and "Passage title: The dark hall" in first["input"]
     keys = [q.key for q in first["questions"]]
     assert keys[:7] == ["intensity", "valence", "dominant_emotion", "reader_feeling", "narrative_mode", "kind", "time_frame"]
     assert "c2_emotion" in keys and keys[-1] == "evidence"
@@ -82,7 +82,9 @@ def test_one_decision_call_per_segment_with_self_contained_questions(monkeypatch
     assert set(by_key["c0_presence"].options) == {"on_scene", "mentioned", "remote", "absent"}
     assert by_key["c0_presence"].catch_all == "absent"
     assert len(by_key["c0_emotion"].options) == 13 and by_key["c0_emotion"].catch_all == "no_clear_emotion"
-    assert by_key["evidence"].options["P0001.S3"] == "Tobin was gone."
+    assert by_key["evidence"].options == {"1": "", "2": "", "3": "", "4": ""}  # sentence numbers, no text
+    assert set(by_key["c0_emotion"].options.values()) == {"", "no clear feeling shown"}
+    assert all(by_key["dominant_emotion"].options.values())  # passage-level emotions keep descriptions
     # A one-sentence segment has no evidence question: the sentence is the evidence.
     other = next(c for c in calls if c is not first)
     assert "evidence" not in [q.key for q in other["questions"]]
@@ -132,8 +134,9 @@ def test_evidence_options_are_capped_for_very_long_segments():
     many = [Sentence(id=f"P{n:04d}.S1", text="Yes." if n % 3 == 0 else f"This is sentence number {n} of many.") for n in range(600)]
     options = evidence_options(many)
     assert len(options) == 200
-    assert "Yes." not in options.values()
-    assert list(options)[0] == "P0001.S1" and list(options) == sorted(options)
+    assert set(options.values()) == {""}
+    assert not any((int(n) - 1) % 3 == 0 for n in options)  # the short "Yes." sentences were dropped
+    assert list(options)[0] == "2" and [int(n) for n in options] == sorted(int(n) for n in options)
     few = [Sentence(id=f"P{n:04d}.S1", text="Yes.") for n in range(255)]
     assert len(evidence_options(few)) == 255  # at the limit: untouched
 

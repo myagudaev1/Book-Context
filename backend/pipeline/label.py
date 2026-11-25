@@ -61,10 +61,13 @@ class LabelStats(BaseModel):
 
 
 def segment_input(book_title: str, segment: Segment, sentences: list[Sentence]) -> str:
-    lines = "\n".join(f"[{s.id}] {s.text}" for s in sentences)
+    """The passage with its sentences numbered from 1. Measured on the API: a
+    book-wide ID such as P0412.S3 costs about 9 tokens every time it appears
+    (once here, once more as an evidence option), a short number about 3."""
+    lines = "\n".join(f"[{n}] {s.text}" for n, s in enumerate(sentences, start=1))
     return (
         f"Book title: {book_title}\nPassage title: {segment.title}\n\n"
-        f"The passage, each sentence prefixed with its ID in brackets:\n{lines}"
+        f"The passage, each sentence prefixed with its number in brackets:\n{lines}"
     )
 
 
@@ -79,26 +82,30 @@ def describe(character: SegmentCharacter) -> str:
         "persona": "the figure",
         "author": "the author",
     }.get(character.type, "the person")
-    aliases = [a for a in character.aliases_seen if a.strip() and a.strip().lower() != character.name.lower()][:4]
-    also = f" (also called {', '.join(repr(a) for a in aliases)})" if aliases else ""
-    return f"{kind} called '{character.name}'{also}"
+    aliases = [a for a in character.aliases_seen if a.strip() and a.strip().lower() != character.name.lower()][:2]
+    also = f" ({', '.join(repr(a) for a in aliases)})" if aliases else ""
+    return f"{kind} '{character.name}'{also}"
 
 
 def evidence_options(sentences: list[Sentence]) -> dict[str, str]:
-    """Sentence ID -> sentence text. Over the option limit: drop sentences
-    under 5 words, then sample evenly down to 200."""
-    if len(sentences) > MAX_EVIDENCE_OPTIONS:
-        longer = [s for s in sentences if len(s.text.split()) >= MIN_EVIDENCE_WORDS]
-        sentences = longer if len(longer) >= 2 else sentences
-        if len(sentences) > EVIDENCE_SAMPLE:
-            step = len(sentences) / EVIDENCE_SAMPLE
-            sentences = [sentences[int(i * step)] for i in range(EVIDENCE_SAMPLE)]
-    return {s.id: s.text for s in sentences}
+    """Option id = the sentence's number in the shared input, with an empty
+    description: the text is already in the shared input, and repeating it (or
+    even "sentence P0412.S3") costs about as many tokens as the passage itself.
+    Over the option limit: drop sentences under 5 words, then sample evenly to 200."""
+    numbered = list(enumerate(sentences, start=1))
+    if len(numbered) > MAX_EVIDENCE_OPTIONS:
+        longer = [(n, s) for n, s in numbered if len(s.text.split()) >= MIN_EVIDENCE_WORDS]
+        numbered = longer if len(longer) >= 2 else numbered
+        if len(numbered) > EVIDENCE_SAMPLE:
+            step = len(numbered) / EVIDENCE_SAMPLE
+            numbered = [numbered[int(i * step)] for i in range(EVIDENCE_SAMPLE)]
+    return {str(n): "" for n, _ in numbered}
 
 
 def segment_questions(segment: Segment, sentences: list[Sentence], profile: ProfileName) -> list[DecisionQuestion]:
     templates = decision_templates(PROMPT)
     emotions = {str(k): str(v) for k, v in templates["emotions"].items()}
+    bare_emotions = dict.fromkeys(emotions, "")  # per character: the names are enough
     kinds = list(templates["kinds_by_profile"][profile])
     title = segment.title
     intensity = "intensity_expository" if profile == "expository" else "intensity_fiction"
@@ -116,7 +123,7 @@ def segment_questions(segment: Segment, sentences: list[Sentence], profile: Prof
         questions += [
             build_question(PROMPT, "presence", f"c{n}_presence", who=who, title=title),
             build_question(PROMPT, "role", f"c{n}_role", who=who, title=title),
-            build_question(PROMPT, "character_emotion", f"c{n}_emotion", options=emotions, who=who, title=title),
+            build_question(PROMPT, "character_emotion", f"c{n}_emotion", options=bare_emotions, who=who, title=title),
         ]
     options = evidence_options(sentences)
     if len(options) >= 2:  # a choice needs two options; one sentence is its own evidence
@@ -154,9 +161,8 @@ def apply_answers(segment: Segment, sentences: list[Sentence], answers: dict[str
                 }
             )
         )
-    by_id = {s.id: s.text for s in sentences}
     evidence = answers.get("evidence")
-    chosen = by_id[evidence.top] if evidence else sentences[0].text
+    chosen = sentences[int(evidence.top) - 1].text if evidence else sentences[0].text
     decision = SegmentDecision(
         source="decision",
         intensity=round(intensity.top_probability, 3),

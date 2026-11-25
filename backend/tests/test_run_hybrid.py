@@ -61,7 +61,7 @@ def decision_answer(q, shared):
     if q.key.endswith("_role"):
         return "main"
     if q.key == "evidence":
-        return sorted(q.options)[0]
+        return "1"
     if q.options and "T1" in q.options:  # storyline assignment: by segment number
         number = int(q.text.split("titled \"Part ")[1][0])
         return f"T{(number + 1) // 2}"

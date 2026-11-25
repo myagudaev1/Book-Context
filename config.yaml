@@ -45,7 +45,7 @@ hybrid_prompt_versions:
   extract: v4
   decision_front_matter: v1
   decision_profile: v1
-  decision_segment: v1
+  decision_segment: v2
   label_segment: v1
   reader_why: v1
   decision_merge: v1
