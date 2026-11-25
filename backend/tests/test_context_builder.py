@@ -255,3 +255,20 @@ def test_a_told_story_in_parts_becomes_one_context_under_its_scene():
     )
     assert shape(t) == [(0, 9, None, 0, None), (10, 50, None, 0, None), (13, 40, 1, 0, None)]
     assert t.frames == [] and t.nodes[3].resumes == 1
+
+
+def test_strong_starts_and_sentence_ends_add_the_end_cut():
+    from backend.pipeline.context_builder import add_end_cuts, sentence_ends, strong_starts
+
+    p = [0.0] * 40
+    types = ["same"] * 40
+    p[10], types[10] = 0.95, "embed_start"  # a strong start
+    p[20], types[20] = 0.85, "embed_start"  # too weak for the question
+    p[30], types[30] = 0.97, "place"  # strong, but not a passage
+    assert strong_starts([10, 20, 30], p, types, 0.9) == [10]
+    listed = {10: list(range(11, 21)), 25: list(range(26, 36))}
+    answers = {10: {"later": 0.1, "1": 0.8, "2": 0.1}, 25: {"later": 0.7, "3": 0.3}}
+    ends = sentence_ends(answers, listed)
+    assert ends == {10: 11, 25: None}  # option "1" is the first listed sentence
+    assert add_end_cuts([10, 20, 30], ends) == [10, 11, 20, 30]
+    assert sentence_ends({}, {10: [11, 12]}) == {10: None}  # no answer: not placed

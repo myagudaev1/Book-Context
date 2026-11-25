@@ -86,6 +86,29 @@ def peak_cuts(
     return sorted(kept)
 
 
+def strong_starts(cuts: list[int], p_change: list[float], types: list[str], min_p: float) -> list[int]:
+    """Pass-1 cuts where a letter, flashback, dream or told story begins with
+    a change probability of at least `min_p`."""
+    return [c for c in cuts if types[c] == EMBED_START and p_change[c] >= min_p]
+
+
+def sentence_ends(answers: dict[int, dict[str, float]], listed: dict[int, list[int]]) -> dict[int, int | None]:
+    """Where each passage ends, from the sentence-level end question: the index
+    of the first sentence back in the story around it. `listed[start]` holds
+    the sentence indexes offered as options "1", "2", ...; `later` or no
+    answer gives None."""
+    out: dict[int, int | None] = {}
+    for start, offered in listed.items():
+        best = top(answers.get(start) or {})
+        out[start] = offered[int(best) - 1] if best is not None and best != LATER else None
+    return out
+
+
+def add_end_cuts(cuts: list[int], ends: dict[int, int | None]) -> list[int]:
+    """The cuts plus the sentences where passages end."""
+    return sorted(set(cuts) | {e for e in ends.values() if e is not None})
+
+
 def drafts_from_cuts(n: int, cuts: list[int]) -> list[Range]:
     starts = [0, *sorted({c for c in cuts if 0 < c < n})]
     ends = [s - 1 for s in starts[1:]] + [n - 1]

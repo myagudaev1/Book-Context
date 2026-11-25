@@ -168,6 +168,8 @@ class ContextRun:
     change: list[dict[str, float]] = field(default_factory=list)  # pass 1, per sentence (index 0 empty)
     candidates: int = 0  # pass-1 sentences at or above the candidate threshold
     cuts: list[int] = field(default_factory=list)  # pass-1 cuts kept at local peaks
+    sentence_end: dict[int, dict[str, float]] = field(default_factory=dict)  # sentence-level end answers, by start
+    sentence_listed: dict[int, list[int]] = field(default_factory=dict)  # the sentences offered, by start
     pass2: list[dict] = field(default_factory=list)  # per join round: drafts, same, events
     splits: list[dict] = field(default_factory=list)  # per split round of oversized drafts
     merge_small: list[dict] = field(default_factory=list)
@@ -251,6 +253,42 @@ async def pass1(book: NumberedBook, sents: Sentences, title: str, profile: Profi
     await asyncio.gather(*(one(w) for w in windows))
     stats.seconds = round(time.perf_counter() - started, 2)
     run.windows = [{"index": w.index, "owned": list(w.owned)} for w in windows]
+
+
+async def ask_sentence_ends(
+    book: NumberedBook, sents: Sentences, title: str, starts: list[int], run: ContextRun
+) -> dict[int, int | None]:
+    """For each strong pass-1 start of an embedded passage, one small call:
+    "where does this passage end?", with the next `sentence_end_options`
+    sentences and `later` as options. The input is the text from two
+    sentences before the start to two after the last option. Calls run in
+    parallel. Returns, per start, the first sentence back in the story (None:
+    later)."""
+    cfg = load_config().segmenter_settings
+    n = len(sents.ids)
+    stats = run.stats.setdefault("ends", PassStats())
+    listed = {s: list(range(s + 1, min(n, s + 1 + cfg.sentence_end_options))) for s in starts}
+    asked = [s for s in starts if listed[s]]
+
+    async def one(s: int) -> None:
+        lo, hi = max(0, s - 2), min(n - 1, s + cfg.sentence_end_options + 2)
+        shared = "\n\n".join([f"Book title: {title}", INPUT_NOTE, text(book, sents, (lo, hi))])
+        question = build_question(
+            PROMPT,
+            "sentence_end",
+            f"x{s}",
+            options={str(k + 1): f"sentence {sents.ids[i]}" for k, i in enumerate(listed[s])},
+            start=sents.ids[s],
+        )
+        result = await llm.decide("seg_ends", shared, [question])
+        stats.add(result, 1)
+        run.sentence_end[s] = {o: round(p, 4) for o, p in result.answers[question.key].probabilities.items()}
+
+    started = time.perf_counter()
+    await asyncio.gather(*(one(s) for s in asked))
+    stats.seconds = round(time.perf_counter() - started, 2)
+    run.sentence_listed = {s: listed[s] for s in asked}
+    return cb.sentence_ends(run.sentence_end, run.sentence_listed)
 
 
 # ---------- grouping ----------

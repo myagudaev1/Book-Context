@@ -193,3 +193,26 @@ def test_blocked_window_is_recorded_and_the_rest_continues(monkeypatch):
         run = asyncio.run(seg.segment(book(12, 5), "Test", "narrative_fiction"))
     assert run.blocked_windows == [1] and usage.fallbacks == {"seg_pass1": 1}
     assert run.tree is not None
+
+
+def test_sentence_end_question_offers_the_next_sentences_and_later(monkeypatch):
+    def answer_end(q, shared):
+        return "5" if "P0010.S1" in q.text else "later"
+
+    calls = fakes.install(monkeypatch, answer_end)
+    numbered = book(12, 5)  # 60 sentences; index 45 is P0010.S1
+    sents = seg.Sentences.of(numbered)
+    run = seg.ContextRun(n=len(sents.ids))
+    ends = asyncio.run(seg.ask_sentence_ends(numbered, sents, "Test", [45, 57], run))
+    assert len(calls) == 2 and all(c["stage"] == "seg_ends" and len(c["questions"]) == 1 for c in calls)
+    first = next(c for c in calls if "P0010.S1" in c["questions"][0].text)
+    q = first["questions"][0]
+    assert sorted(q.options, key=lambda o: (o != "later", int(o) if o.isdigit() else 0)) == ["later", *map(str, range(1, 11))]
+    assert q.options["1"] == "sentence P0010.S2" and q.options["10"] == "sentence P0012.S1"
+    assert q.catch_all == "later"
+    # Two sentences of text on each side of the window, no more.
+    assert "[P0009.S4]" in first["input"] and "[P0009.S3]" not in first["input"]
+    assert "[P0012.S3]" in first["input"] and "[P0012.S4]" not in first["input"]
+    assert ends == {45: 50, 57: None}  # option 5 is the fifth sentence after the start (P0011.S1)
+    assert run.sentence_listed[57] == [58, 59]  # near the end of the book, fewer options
+    assert run.stats["ends"].questions == 2

@@ -45,6 +45,7 @@ segmenter_settings:
   peak_radius: 3             # pass 1: a cut is kept only if it is the strongest change within 3 sentences each side
   min_cut_gap: 4             # pass 1: at least 4 sentences between cuts (a short letter or flashback keeps both ends)
   excerpt_tokens: 400        # pass 2 rounds after the first show long drafts as their first and last ~400 tokens
+  sentence_end_options: 10   # sentences offered by the sentence-level passage-end question
   min_context_words: 60      # smaller contexts merge into a neighbour (embedded passages excepted)
   max_context_words: 2500    # larger contexts get the pass 2 split check; shorter embedded passages become one context
   thresholds:
@@ -53,9 +54,10 @@ segmenter_settings:
     split: 0.5               # pass 2: a draft holds more than one context
     voice: 0.5               # pass 3: a different narrator begins
     embedded_kind: 0.5       # pass 3: a letter, flashback, dream or told story counts as inside
+    passage_start: 0.9       # pass 1: an embed_start cut this strong gets a sentence-level end question
     returns: 0.3             # pass 3: ask which earlier context a passage returns to
   prompt_versions:           # used and hashed only with segmenter decision
-    decision_contexts: v2
+    decision_contexts: v3
 decision:
   model: gemini-decision-1
   usd_per_million_input_tokens: 0.10   # output is free (no generated tokens)
