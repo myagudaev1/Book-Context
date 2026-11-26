@@ -63,6 +63,19 @@ segmenter_settings:
     embedded_kind: 0.5       # pass 3: a letter, flashback, dream or told story counts as inside
     passage_start: 0.9       # pass 1: an embed_start cut this strong gets a sentence-level end question
     returns: 0.3             # pass 3: ask which earlier context a passage returns to
+  # Pass 1 (experiment, branch lean): sentence = one question per sentence (default);
+  # window = per chunk (hybrid_chunk_tokens) "how many contexts?" (score 1 to 8) and,
+  # per window of 20 sentences with step 10, "where does a new context start?" and
+  # "where does a letter, flashback, dream or told story start?" (sentence options
+  # plus none). A sentence's probability is the maximum over the windows holding it.
+  # Pass 2 then drops the preferred length and pays count_weight per cut above or
+  # below each chunk's expected count.
+  pass1: sentence
+  window_sentences: 20
+  window_step: 10
+  count_weight: 1.0
+  window_prompt_versions:    # used and hashed only with pass1 window
+    decision_windows: v1
   prompt_versions:           # used and hashed only with segmenter decision
     decision_contexts: v4
     describe_segments: v1

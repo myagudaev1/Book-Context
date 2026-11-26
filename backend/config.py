@@ -25,6 +25,7 @@ class Models(BaseModel):
 Engine = Literal["claude", "gemini_hybrid"]
 Segmenter = Literal["haiku", "decision"]
 Words = Literal["eager", "lazy"]
+Pass1 = Literal["sentence", "window"]
 
 
 class DPProfile(BaseModel):
@@ -53,6 +54,15 @@ class SegmenterConfig(BaseModel):
         "returns": 0.3, "passage_start": 0.9,
     }
     prompt_versions: dict[str, str] = {}  # extra prompts, used and hashed only with segmenter decision
+    # Pass 1: "sentence" asks one question per sentence (the Phase B behaviour);
+    # "window" asks per chunk how many contexts it holds and, per window of
+    # `window_sentences` sentences (step `window_step`), where a context and
+    # where an embedded passage start. Pass 2 then follows the chunk counts.
+    pass1: Pass1 = "sentence"
+    window_sentences: int = 20
+    window_step: int = 10
+    count_weight: float = 1.0  # pass 2 with pass1 window: penalty per cut above or below a chunk's expected count
+    window_prompt_versions: dict[str, str] = {}  # used and hashed only with pass1 window
 
     def dp_for(self, profile: str) -> DPProfile:
         return self.dp["expository" if profile == "expository" else "fiction"]
@@ -101,6 +111,7 @@ def load_config() -> Config:
 _engine_override: contextvars.ContextVar[Engine | None] = contextvars.ContextVar("engine", default=None)
 _segmenter_override: contextvars.ContextVar[Segmenter | None] = contextvars.ContextVar("segmenter", default=None)
 _words_override: contextvars.ContextVar[Words | None] = contextvars.ContextVar("words", default=None)
+_pass1_override: contextvars.ContextVar[Pass1 | None] = contextvars.ContextVar("pass1", default=None)
 
 
 def active_engine() -> Engine:
@@ -122,6 +133,23 @@ def active_words() -> Words:
     if active_segmenter() != "decision":
         return "eager"
     return _words_override.get() or load_config().words
+
+
+def active_pass1() -> Pass1:
+    """How the decision segmenter's pass 1 asks. Always `sentence` unless
+    engine gemini_hybrid with segmenter decision."""
+    if active_segmenter() != "decision":
+        return "sentence"
+    return _pass1_override.get() or load_config().segmenter_settings.pass1
+
+
+@contextmanager
+def use_pass1(pass1: Pass1 | None) -> Iterator[None]:
+    token = _pass1_override.set(pass1)
+    try:
+        yield
+    finally:
+        _pass1_override.reset(token)
 
 
 @contextmanager
@@ -173,6 +201,8 @@ def active_prompt_versions(engine: Engine | None = None) -> dict[str, str]:
         versions.update(cfg.segmenter_settings.prompt_versions)
     if active_words() == "lazy":
         versions.update(cfg.lazy_prompt_versions)
+    if active_pass1() == "window":
+        versions.update(cfg.segmenter_settings.window_prompt_versions)
     return versions
 
 
@@ -193,6 +223,8 @@ def prompts_hash(versions: dict[str, str] | None = None, engine: Engine | None =
             joined = "segmenter=decision;" + joined
             if active_words() == "lazy":  # words eager keeps the Phase B hash
                 joined = "words=lazy;" + joined
+            if active_pass1() == "window":  # pass1 sentence keeps the hash above
+                joined = "pass1=window;" + joined
     return hashlib.sha256(joined.encode()).hexdigest()[:8]
 
 

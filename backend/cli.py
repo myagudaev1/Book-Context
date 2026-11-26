@@ -56,7 +56,7 @@ from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.config import active_engine, prompts_hash, use_engine, use_segmenter, use_words
+from backend.config import active_engine, prompts_hash, use_engine, use_pass1, use_segmenter, use_words
 from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
@@ -114,6 +114,11 @@ def main(argv: list[str] | None = None) -> int:
             "--segmenter", choices=["haiku", "decision"], default=None,
             help="override `segmenter` from config.yaml (engine gemini_hybrid only)",
         )
+    for command in (run, seg):
+        command.add_argument(
+            "--pass1", choices=["sentence", "window"], default=None,
+            help="override segmenter_settings.pass1 from config.yaml (segmenter decision only)",
+        )
     for command in (ingest, extract, run, revalidate, stats):
         command.add_argument(
             "--words", choices=["eager", "lazy"], default=None,
@@ -129,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     segmenter = getattr(args, "segmenter", None)
     if args.command == "segment":
         engine, segmenter = "gemini_hybrid", "decision"
-    with use_engine(engine), use_segmenter(segmenter), use_words(getattr(args, "words", None)):
+    with use_engine(engine), use_segmenter(segmenter), use_words(getattr(args, "words", None)), \
+            use_pass1(getattr(args, "pass1", None)):
         return _dispatch(args)
 
 
@@ -487,6 +493,10 @@ def print_segment_summary(data: dict) -> None:
         ops = Counter(e["op"] for round_ in data["pass2"] for e in round_["events"])
         print(f"pass 2:       {len(data['pass2'])} round(s); drafts at start {len(data['pass2'][0]['drafts']) if data['pass2'] else 0}; "
               f"joins {ops['join']}, splits {ops['split']}; small merges {len(data['merge_small'])}")
+    if data.get("chunk_counts"):
+        counts = ", ".join(f"{c['expected']:.1f}" for c in data["chunk_counts"])
+        print(f"windows:      {len(data['window_answers'])} windows in {len(data['chunk_counts'])} chunks; "
+              f"expected contexts per chunk: {counts}")
     for name, s in data["stats"].items():
         print(f"{name}:        {s['calls']} call(s), {s['questions']:,} questions, {s['tokens']:,} tokens, "
               f"${s['cost_usd']:.4f}, {s['seconds']:.1f}s")

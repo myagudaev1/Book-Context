@@ -42,10 +42,11 @@ import time
 from dataclasses import dataclass, field
 
 from backend import llm
-from backend.config import claude_concurrency, decision_templates, load_config
+from backend.config import active_pass1, claude_concurrency, decision_templates, load_config
 from backend.pipeline import context_builder as cb
 from backend.pipeline import dp_segmenter as dp
 from backend.pipeline.decisions import build_question
+from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunk
 from backend.pipeline.sentences import render_range
 from backend.pipeline.tokens import count_tokens
@@ -53,6 +54,7 @@ from backend.pipeline.validate import Index, validate_chunk
 from backend.schemas import CarryOver, Chunk, DecisionQuestion, DecisionResult, NumberedBook, ProfileName, Segment
 
 PROMPT = "decision_contexts"
+WINDOW_PROMPT = "decision_windows"  # pass1 window
 BACK_EXCERPT_SENTENCES = 2  # first and last sentences shown for each context a passage may return to
 END_LISTED = 5  # the passage-end question offers the starts of this many following contexts
 END_EXCERPT = (3, 2)  # first and last sentences shown for each context in the passage-end call
@@ -187,6 +189,11 @@ class ContextRun:
     blocked_windows: list[int] = field(default_factory=list)
     haiku_windows: list[dict] = field(default_factory=list)  # blocked windows split by Haiku instead
     blocked_calls: dict[str, int] = field(default_factory=dict)  # later passes: refused calls, by stage
+    # pass1 window only
+    chunk_counts: list[dict] = field(default_factory=list)  # per chunk: owned range, count probabilities, expected
+    window_answers: list[dict] = field(default_factory=list)  # per window: range, start and embed probabilities
+    p_start: list[float] = field(default_factory=list)  # per sentence: max over windows, "a new context starts here"
+    p_embed: list[float] = field(default_factory=list)  # per sentence: max over windows, "an embedded passage starts here"
 
     def p_change(self) -> list[float]:
         return [cb.change_probability(p) if i else 1.0 for i, p in enumerate(self.change)]
@@ -266,6 +273,126 @@ async def pass1(book: NumberedBook, sents: Sentences, title: str, profile: Profi
     await asyncio.gather(*(one(w) for w in windows))
     stats.seconds = round(time.perf_counter() - started, 2)
     run.windows = [{"index": w.index, "owned": list(w.owned)} for w in windows]
+
+
+# ---------- pass 1 with pass1 window ----------
+
+
+def chunk_windows(sents: Sentences, book: NumberedBook, context_tokens: int) -> list[Window]:
+    """The hybrid chunks (about `hybrid_chunk_tokens`, cut between paragraphs)
+    as pass-1 windows: each owns its sentences and shows `context_tokens` of
+    read-only text before it."""
+    position = {sid: i for i, sid in enumerate(sents.ids)}
+    out = []
+    for k, chunk in enumerate(make_chunks(book, load_config().hybrid_chunk_tokens), start=1):
+        a, b = position[chunk.start], position[chunk.end]
+        j, used = a, 0
+        while j > 0 and used + sents.tokens[j - 1] <= context_tokens:
+            j -= 1
+            used += sents.tokens[j]
+        out.append(Window(k, (a, b), (j, a - 1) if j < a else None, None))
+    return out
+
+
+def sentence_windows(a: int, b: int, size: int, step: int) -> list[cb.Range]:
+    """Windows of `size` sentences every `step` sentences over a..b; the last
+    one ends at b and no window lies inside the one before it."""
+    out: list[cb.Range] = []
+    start = a
+    while True:
+        end = min(b, start + size - 1)
+        out.append((start, end))
+        if end >= b:
+            return out
+        start += step
+
+
+def window_probabilities(n: int, answers: list[dict]) -> tuple[list[float], list[float]]:
+    """Per sentence, the maximum over the windows that contain it of the
+    probability that a new context (an embedded passage) starts there.
+    `answers`: per window {"start": {index: p}, "embed": {index: p}}."""
+    p_start, p_embed = [0.0] * n, [0.0] * n
+    for answer in answers:
+        for i, p in answer["start"].items():
+            p_start[int(i)] = max(p_start[int(i)], p)
+        for i, p in answer["embed"].items():
+            p_embed[int(i)] = max(p_embed[int(i)], p)
+    return p_start, p_embed
+
+
+def change_from_windows(p_start: float, p_embed: float) -> dict[str, float]:
+    """A pass-1 answer in the per-sentence shape, so the later passes read it
+    as before: a context starts with max(start, embed); the embedded share is
+    the embed probability."""
+    p = max(p_start, p_embed)
+    embedded = min(p_embed, p)
+    return {cb.SAME: round(1 - p, 4), "action": round(p - embedded, 4), cb.EMBED_START: round(embedded, 4)}
+
+
+async def pass1_windows(book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, run: ContextRun) -> list[Window]:
+    """One Decision call per chunk: "how many contexts?" (score 1 to 8) and,
+    per window of `window_sentences` sentences (step `window_step`), "where does
+    a new context start?" and "where does an embedded passage start?" with the
+    window's sentences plus `none` as options. Fills `run.change` in the
+    per-sentence shape. Returns the chunks (blocked ones go to Haiku as in the
+    sentence mode)."""
+    cfg = load_config().segmenter_settings
+    words = _words(profile)
+    stats = run.stats.setdefault("pass1", PassStats())
+    n = len(sents.ids)
+    chunks = chunk_windows(sents, book, cfg.context_tokens)
+    run.change = [{} for _ in range(n)]
+
+    async def one(chunk: Window) -> None:
+        a, b = chunk.owned
+        parts = [f"Book title: {title}", words.rules, INPUT_NOTE]
+        if chunk.before:
+            parts.append("=== Text before (for context only) ===\n" + text(book, sents, chunk.before))
+        parts.append("=== Text to judge ===\n" + text(book, sents, chunk.owned))
+        questions = [build_question(WINDOW_PROMPT, "count", "count", anchor=words.anchor)]
+        plan: list[tuple[int, list[int]]] = []
+        for w, (lo, hi) in enumerate(sentence_windows(a, b, cfg.window_sentences, cfg.window_step)):
+            listed = [i for i in range(lo, hi + 1) if i > 0]  # sentence 0 always starts a context
+            if not listed:
+                continue
+            options = {str(k + 1): f"sentence {sents.ids[i]}" for k, i in enumerate(listed)}
+            span = {"first": sents.ids[lo], "last": sents.ids[hi]}
+            questions += [
+                build_question(WINDOW_PROMPT, "window_start", f"s{w}", options=options, anchor=words.anchor, **span),
+                build_question(WINDOW_PROMPT, "window_embed", f"e{w}", options=options, **span),
+            ]
+            plan.append((w, listed))
+        try:
+            result = await llm.decide("seg_pass1", "\n\n".join(parts), questions)
+        except llm.DecisionBlocked:
+            run.blocked_windows.append(chunk.index)
+            llm.note_fallback("seg_pass1")
+            return
+        stats.add(result, len(questions))
+        count = result.answers["count"]
+        run.chunk_counts.append({
+            "chunk": chunk.index, "owned": [a, b], "expected": round((count.score or 0.0) + 1, 4),
+            "probabilities": {k: round(v, 4) for k, v in count.probabilities.items()},
+        })
+        for w, listed in plan:
+            start, embed = result.answers[f"s{w}"].probabilities, result.answers[f"e{w}"].probabilities
+            run.window_answers.append({
+                "chunk": chunk.index, "range": [listed[0], listed[-1]],
+                "start": {i: round(start.get(str(k + 1), 0.0), 4) for k, i in enumerate(listed)},
+                "embed": {i: round(embed.get(str(k + 1), 0.0), 4) for k, i in enumerate(listed)},
+                "none": [round(start.get("none", 0.0), 4), round(embed.get("none", 0.0), 4)],
+            })
+
+    started = time.perf_counter()
+    await asyncio.gather(*(one(c) for c in chunks))
+    stats.seconds = round(time.perf_counter() - started, 2)
+    run.chunk_counts.sort(key=lambda c: c["chunk"])
+    run.window_answers.sort(key=lambda w: w["range"][0])
+    run.p_start, run.p_embed = window_probabilities(n, run.window_answers)
+    for i in range(1, n):
+        run.change[i] = change_from_windows(run.p_start[i], run.p_embed[i])
+    run.windows = [{"index": c.index, "owned": list(c.owned)} for c in chunks]
+    return chunks
 
 
 async def ask_sentence_ends(
@@ -396,14 +523,24 @@ async def pass2(
     cut, so in practice none)."""
     cfg = load_config().segmenter_settings
     started = time.perf_counter()
-    shape = cfg.dp_for(profile)
-    settings = dp.DPSettings(
-        cut_price=shape.cut_price, preferred_words=shape.preferred_words, sigma=shape.sigma,
-        max_words=cfg.max_context_words,
-    )
-    result = dp.best_cuts(p_change, sents.words, settings, forced, exempt)
+    if run.chunk_counts or active_pass1() == "window":
+        # pass1 window: no preferred length; each chunk's expected count pulls its number of cuts.
+        counts = [dp.ChunkCount(c["owned"][0], c["owned"][1], c["expected"]) for c in run.chunk_counts]
+        result = dp.best_cuts_counted(
+            p_change, sents.words, counts, cfg.count_weight, cfg.max_context_words, 0.0, forced
+        )
+        settings_used = {"count_weight": cfg.count_weight, "max_words": cfg.max_context_words,
+                         "targets": [round(c.target_cuts, 3) for c in counts]}
+    else:
+        shape = cfg.dp_for(profile)
+        settings = dp.DPSettings(
+            cut_price=shape.cut_price, preferred_words=shape.preferred_words, sigma=shape.sigma,
+            max_words=cfg.max_context_words,
+        )
+        result = dp.best_cuts(p_change, sents.words, settings, forced, exempt)
+        settings_used = vars(settings)
     run.pass2 = {
-        "settings": vars(settings), "forced": sorted(forced), "exempt": sorted(exempt),
+        "settings": settings_used, "forced": sorted(forced), "exempt": sorted(exempt),
         "cuts": result.cuts, "score": round(result.score, 4),
     }
     drafts = cb.drafts_from_cuts(run.n, result.cuts)
@@ -611,7 +748,8 @@ def window_chunk(book: NumberedBook, sents: Sentences, window: Window) -> Chunk:
 
 
 async def split_blocked_windows(
-    book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, run: ContextRun
+    book: NumberedBook, sents: Sentences, title: str, profile: ProfileName, run: ContextRun,
+    windows: list[Window] | None = None,
 ) -> set[int]:
     """Each pass-1 window the Decisions API refused is split by Haiku with the
     `extract_v4` path. Its sentences get pass-1 answers made from Haiku's
@@ -621,7 +759,7 @@ async def split_blocked_windows(
     if not run.blocked_windows:
         return set()
     cfg = load_config().segmenter_settings
-    windows = {w.index: w for w in make_windows(sents, cfg.window_tokens, cfg.context_tokens)}
+    windows = {w.index: w for w in (windows or make_windows(sents, cfg.window_tokens, cfg.context_tokens))}
     index = Index(book)
     semaphore = asyncio.Semaphore(claude_concurrency())
     cuts: set[int] = set()
@@ -686,8 +824,13 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
     th = cfg.thresholds
     sents = Sentences.of(book)
     run = ContextRun(n=len(sents.ids))
-    await pass1(book, sents, title, profile, run)
-    haiku = await split_blocked_windows(book, sents, title, profile, run)
+    window = active_pass1() == "window"
+    if window:
+        chunks = await pass1_windows(book, sents, title, profile, run)
+        haiku = await split_blocked_windows(book, sents, title, profile, run, chunks)
+    else:
+        await pass1(book, sents, title, profile, run)
+        haiku = await split_blocked_windows(book, sents, title, profile, run)
     p_change = run.p_change()
     types = run.change_types()
     run.candidates = len(cb.cuts_from_pass1(p_change, th["candidate"]))
@@ -697,7 +840,12 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
     # Strong starts of a letter, flashback, dream or told story: where does each end?
     # (Haiku already gave the ends of the passages in refused windows.)
     strength = list(p_change)  # how likely each sentence starts a context: pass 1, or the sentence-level end answer
-    starts = [c for c in cb.strong_starts(run.cuts, p_change, types, th["passage_start"]) if c not in haiku]
+    if window:
+        # The embed question answers directly: a passage starts where its own probability is strong.
+        starts = [i for i in range(1, run.n) if run.p_embed[i] >= th["passage_start"] and i not in haiku]
+        run.cuts = sorted(set(run.cuts) | set(starts))
+    else:
+        starts = [c for c in cb.strong_starts(run.cuts, p_change, types, th["passage_start"]) if c not in haiku]
     ends = await ask_sentence_ends(book, sents, title, starts, run) if starts else {}
     end_answers: dict[int, float] = {}
     for start, end in ends.items():
@@ -706,7 +854,13 @@ async def segment(book: NumberedBook, title: str, profile: ProfileName) -> Conte
             option = str(run.sentence_listed[start].index(end) + 1)
             end_answers[end] = max(end_answers.get(end, 0.0), run.sentence_end[start][option])
             strength[end] = max(strength[end], run.sentence_end[start][option])
-    forced, exempt = cb.protected_cuts(run.cuts, p_change, types, end_answers, th["protect"], haiku)
+    if window:
+        # Passage starts at `protect` or more (embed probability) and confident passage ends are forced.
+        forced = {i for i in starts if run.p_embed[i] >= th["protect"]}
+        forced |= {e for e, p in end_answers.items() if p >= th["protect"]} | haiku
+        exempt = set(forced) & set(starts)
+    else:
+        forced, exempt = cb.protected_cuts(run.cuts, p_change, types, end_answers, th["protect"], haiku)
     run.protected = sorted(forced)
     drafts = run.contexts = await pass2(book, sents, title, profile, strength, forced, exempt, run)
 
@@ -821,6 +975,10 @@ def run_json(run: ContextRun, sents: Sentences) -> dict:
         },
         "segments": segment_rows(run, sents) if tree else [],
         "stats": {name: vars(s) for name, s in run.stats.items()},
+        "pass1_mode": "window" if run.chunk_counts or run.window_answers else "sentence",
+        "chunk_counts": run.chunk_counts,
+        "window_answers": [{**w, "start": {str(k): v for k, v in w["start"].items()},
+                            "embed": {str(k): v for k, v in w["embed"].items()}} for w in run.window_answers],
         "blocked_windows": run.blocked_windows,
         "haiku_windows": run.haiku_windows,
         "blocked_calls": run.blocked_calls,
