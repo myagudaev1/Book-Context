@@ -250,7 +250,7 @@ def test_trailer_regeneration_updates_the_trailer_and_its_warnings(client, monke
     )
     calls = []
 
-    async def fake_make_trailer(meta, profile, characters, storylines, segments):
+    async def fake_make_trailer(meta, profile, characters, storylines, segments, texts=None):
         calls.append(len(segments))
         return Trailer(logline="New logline", shots=shots(words=40), selected_segment_ids=["s1"],
                        warnings=["The voiceover has 40 words in total; it must have 70 to 80."])

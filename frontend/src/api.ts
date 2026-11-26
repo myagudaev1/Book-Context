@@ -1,4 +1,4 @@
-import type { Book, BookListItem, JobStatus, ProfileName, TextSentence, Trailer } from "./types";
+import type { Book, BookListItem, JobStatus, ProfileName, SegmentWords, TextSentence, Trailer } from "./types";
 
 export const API_URL: string = (import.meta.env.VITE_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
 
@@ -56,6 +56,8 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ profile }),
     }),
+  words: (id: string, segmentId: string) =>
+    request<SegmentWords>(`/books/${id}/segments/${encodeURIComponent(segmentId)}/words`),
   regenerateTrailer: (id: string) =>
     request<{ trailer: Trailer; warnings: string[] }>(`/books/${id}/trailer`, { method: "POST" }),
 };

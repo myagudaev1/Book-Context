@@ -66,6 +66,22 @@ segmenter_settings:
   prompt_versions:           # used and hashed only with segmenter decision
     decision_contexts: v4
     describe_segments: v1
+# When the words of each context (title, one-sentence summary, reader-feeling
+# "why") are written, with engine gemini_hybrid and segmenter decision only:
+# eager = in the main run (the B2 describe step, Phase B behaviour);
+# lazy  = not in the main run: Haiku finds only character names per chunk, code
+#         matches them to contexts, and one Haiku call writes a context's words
+#         when a user first opens it (GET /books/{id}/segments/{sid}/words).
+#         Titles in book.json are then a snippet of the evidence sentence.
+words: eager
+lazy_prompt_versions:        # used and hashed only with words lazy
+  names: v1
+  decision_segment: v5       # v4 plus the "who tells this passage" question
+  storylines_names: v2       # threads from evidence sentences and on-scene people
+  decision_storyline: v3     # each context assigned with its own text as input
+  trailer: v3                # Sonnet gets the selected contexts' text, not summaries
+  decision_trailer: v3       # guards read the selected contexts' text
+  segment_words: v1          # the on-demand words of one context
 decision:
   model: gemini-decision-1
   usd_per_million_input_tokens: 0.10   # output is free (no generated tokens)

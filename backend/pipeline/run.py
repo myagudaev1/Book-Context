@@ -18,14 +18,23 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator, get_args
+from typing import Awaitable, Callable, Iterator, get_args
 
 from backend import llm
-from backend.config import ROOT, active_engine, active_prompt_versions, active_segmenter, load_config, prompts_hash
+from backend.config import (
+    ROOT,
+    active_engine,
+    active_prompt_versions,
+    active_segmenter,
+    active_words,
+    load_config,
+    prompts_hash,
+)
 from backend.ingest import ingest_file
+from backend.pipeline import lazy as lazy_words
 from backend.pipeline import segmenter
 from backend.pipeline.chunk import make_chunks
-from backend.pipeline.describe import describe_and_label, finish_decision
+from backend.pipeline.describe import SegmentWords, build_segment, describe_and_label, finish_decision
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.merge import apply_merge, describe_characters, merge_characters, normalize
 from backend.pipeline.profile import detect_profile
@@ -176,11 +185,20 @@ async def _run_stages(
     cfg = load_config()
     hybrid = active_engine() == "gemini_hybrid"
     decision = hybrid and active_segmenter() == "decision"  # Phase B: Gemini finds the contexts
+    lazy = decision and active_words() == "lazy"  # no words per context in the main run
+    why_task: asyncio.Task | None = None  # hybrid engine, words eager: the reader "why" sentences
     label_stats = LabelStats()
     segmenter_fallback: str | None = None  # why the decision segmenter's result was not used
     warnings: list[str] = []
     seconds: dict[str, float] = {}
     background_seconds: dict[str, float] = {}
+    timeline: dict[str, list[float]] = {}  # stage -> [start, end], seconds from the start of the run
+    t0 = time.perf_counter()
+
+    def mark(name: str, started: float) -> float:
+        ended = time.perf_counter()
+        timeline[name] = [round(started - t0, 2), round(ended - t0, 2)]
+        return round(ended - started, 2)
 
     @contextmanager
     def stage(name: str, message: str, shown_as: str | None = None) -> Iterator[None]:
@@ -189,7 +207,15 @@ async def _run_stages(
         report(shown_as or name, 0.0, message)
         started = time.perf_counter()
         yield
-        seconds[name] = round(time.perf_counter() - started, 2)
+        seconds[name] = mark(name, started)
+
+    async def in_background(name: str, work: Callable[[], Awaitable]):
+        """Run `work()`, recording its time as background work."""
+        started = time.perf_counter()
+        try:
+            return await work()
+        finally:
+            background_seconds[name] = mark(name, started)
 
     with llm.track_usage() as usage:
         with stage("ingesting", "Reading the book"):
@@ -220,6 +246,13 @@ async def _run_stages(
                 language=detected.language,
                 chapters=result.detection_method != "none",
             )
+            names_task = None
+            if lazy:
+                # Character names for the whole book (Haiku, per chunk) run next to the segmenter.
+                names_task = asyncio.create_task(
+                    in_background("names", lambda: lazy_words.find_names(book, meta_title, profile.profile))
+                )
+                background.append(names_task)
             if not decision:
                 # The hybrid engine uses smaller chunks: more, shorter extraction calls in parallel.
                 chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens if hybrid else None)
@@ -249,13 +282,19 @@ async def _run_stages(
                     warnings += [f"segmenter: {w}" for w in segmenter.fallback_warnings(contexts, sents)]
                 else:
                     # Unusable or failed: the whole book goes to the Haiku segmenter.
-                    decision = False
+                    decision = lazy = False
+                    if names_task is not None:
+                        names_task.cancel()  # extract_v4 finds the names itself
                     llm.note_fallback("segmenter")
                     warnings.append(f"segmenter: the Haiku segmenter split the whole book instead ({segmenter_fallback})")
                     with stage("fallback_extracting", "Splitting the book into contexts", shown_as="extracting"):
                         chunks = await asyncio.to_thread(make_chunks, book, cfg.hybrid_chunk_tokens)
                         extractions = await extract_chunks(book, chunks, profile.profile, meta_title, progress)
-            if decision:
+            if lazy:
+                with stage("labelling", "Labelling contexts", shown_as="extracting"):
+                    pieces, label_stats, missing = await label_lazy(book, index, rows, names_task, meta_title, profile.profile, labelled)
+                    warnings += [f"names: chunk {cid} failed, its names may be missing" for cid in missing]
+            elif decision:
                 with stage("labelling", "Describing and labelling contexts", shown_as="extracting"):
                     pieces, label_stats, undescribed = await describe_and_label(
                         book, index, rows, meta_title, profile.profile, labelled
@@ -268,15 +307,12 @@ async def _run_stages(
             # The "why" sentences need only the labelled segments. They are
             # written in the background while merge, storylines and trailer run.
 
-            async def timed_whys() -> dict[str, str]:
-                started = time.perf_counter()
-                try:
-                    return await write_whys(pieces, meta_title, profile.profile, label_stats)
-                finally:
-                    background_seconds["why"] = round(time.perf_counter() - started, 2)
-
-            why_task = asyncio.create_task(timed_whys())
-            background.append(why_task)
+            # Words lazy: no "why" in the main run (written when a context is opened).
+            if not lazy:
+                why_task = asyncio.create_task(
+                    in_background("why", lambda: write_whys(pieces, meta_title, profile.profile, label_stats))
+                )
+                background.append(why_task)
             frames = profile.profile != "expository"
             extraction = (
                 finish_decision(pieces, contexts.tree, rows, frames)
@@ -291,7 +327,7 @@ async def _run_stages(
                 extraction.segments, meta_title, profile.profile
             )
             describing = None
-            if hybrid:
+            if hybrid and not lazy:  # words lazy writes no character descriptions
                 # One Haiku call for the top characters' descriptions. Only the
                 # trailer and the saved book need them, so it runs next to the
                 # storyline stage instead of in front of it.
@@ -316,9 +352,17 @@ async def _run_stages(
                 # final gate treats as fatal. Engine claude is left as it was at
                 # demo-v1 (it has the same rare failure).
                 segments, too_deep = drop_too_deep(segments)
+        texts = trailer_texts = None
+        if active_words() == "lazy":
+            # Even after a segmenter fallback: the lazy storyline and trailer prompts are in force.
+            units = lazy_words.context_units(
+                [x.id for x in index.sentences], [x.text for x in index.sentences], segments
+            )
+            texts = {sid: lazy_words.join_units(u) for sid, u in units.items()}
+            trailer_texts = {sid: lazy_words.cut_words(u) for sid, u in units.items()}
         with stage("storylines", "Finding storylines"):
             storylines, assigned = await assign_storylines(
-                segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile]
+                segments, characters, meta_title, profile.profile, STORYLINE_LABELS[profile.profile], texts
             )
             if describing is not None:
                 characters = await describing
@@ -339,8 +383,8 @@ async def _run_stages(
             chapters=book.chapters,
         )
         with stage("trailer", "Writing the trailer"):
-            trailer = await make_trailer(meta, profile, characters, storylines, segments)
-        if hybrid:
+            trailer = await make_trailer(meta, profile, characters, storylines, segments, texts=trailer_texts)
+        if why_task is not None:
             segments = apply_whys(segments, await why_task)
 
     real = [s for s in segments if not s.synthetic]
@@ -378,6 +422,7 @@ async def _run_stages(
             unlabelled_segments=label_stats.unlabelled,
             storyline_stretches=storyline_stretches(segments) if hybrid else {},
             segmenter_fallback=segmenter_fallback,
+            timeline=timeline if hybrid else {},
         ),
         versions=BookVersions(
             prompt_versions=active_prompt_versions(),
@@ -417,6 +462,39 @@ async def decision_contexts(
         return None, [], f"the decision segmenter failed: {type(err).__name__}: {str(err)[:200]}"
     write_atomic(contexts_path(sha), json.dumps({**segmenter.run_json(contexts, sents), "profile": profile}))
     return contexts, rows, segmenter.unusable(rows, sum(sents.words))
+
+
+async def label_lazy(
+    book, index: Index, rows: list[dict], names_task, title: str, profile: ProfileName, on_progress
+) -> tuple[list, LabelStats, list[str]]:
+    """Words lazy: candidate characters by name match, one Decision call per
+    context, then placeholder words. Returns the labelled segments, the label
+    stats and the IDs of name chunks whose call failed."""
+    found = await names_task
+    ids = [x.id for x in index.sentences]
+    candidates = lazy_words.candidates(ids, [x.text for x in index.sentences], rows, found)
+    segments = [
+        build_segment(
+            index, row, SegmentWords(id=row["id"], title=f"Context {row['id']}", summary="", characters=candidates[row["id"]])
+        )
+        for row in rows
+    ]
+    labelled, stats = await label_segments(index, segments, profile, title, on_progress)
+    return [lazy_words.with_placeholders(s) for s in labelled], stats, [c.chunk_id for c in found if c.failed]
+
+
+def is_lazy(book: Book) -> bool:
+    """A book analysed with words lazy (its prompt versions include the names prompt)."""
+    return "names" in book.versions.prompt_versions
+
+
+def cached_texts(sha: str, book: Book) -> dict[str, list[str]]:
+    """Segment ID -> own sentences, from the cached sentences.json."""
+    path = sentences_path(sha)
+    if not path.exists():
+        raise PipelineError("The sentence file for this book is missing.")
+    sentences = json.loads(path.read_text(encoding="utf-8"))
+    return lazy_words.context_units(list(sentences), [v["text"] for v in sentences.values()], book.segments)
 
 
 def name_frames(segments: list[BookSegment], characters: list[Character]) -> list[BookSegment]:
@@ -731,8 +809,11 @@ async def regenerate_trailer(sha: str) -> Book:
     book = load_cached(sha)
     if book is None:
         raise PipelineError("This book is not analysed yet.")
+    texts = None
+    if is_lazy(book):
+        texts = {sid: lazy_words.cut_words(u) for sid, u in cached_texts(sha, book).items()}
     with llm.track_usage() as usage:
-        trailer = await make_trailer(book.meta, book.profile, book.characters, book.storylines, book.segments)
+        trailer = await make_trailer(book.meta, book.profile, book.characters, book.storylines, book.segments, texts=texts)
     stats = book.stats.model_copy(
         update={
             "tokens_in": book.stats.tokens_in + usage.tokens_in,

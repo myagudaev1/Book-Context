@@ -139,6 +139,23 @@ In the full pipeline (`backend/pipeline/describe.py`), Haiku then writes only th
 
 Fallbacks: a pass-1 window refused by the Decisions API (`DecisionBlocked`) is split by Haiku with the `extract_v4` path and its cuts are protected; a refused call of a later pass uses defaults (no split, no passage end, the nesting pass 1 suggested); both are counted in `stats.fallbacks`. If the segmenter fails, or gives fewer than 3 contexts or more than one context per 80 words on average, the whole book goes to the Haiku segmenter and the reason is in `stats.segmenter_fallback` and the warnings. Hand labels for evaluation: `label-sheet` and `label-import` (reports/labels/, git-ignored).
 
+### 3.3 Words `lazy` (branch `lean`, engine `gemini_hybrid` with segmenter `decision` only)
+
+`words: eager | lazy` in `config.yaml`, default `eager` (the 3.2 behaviour, unchanged, same prompts hash). With `lazy` the main run writes no words per context: writing happens only for storyline names, the trailer, and on demand when a user opens a context. Lazy prompts and overrides are listed under `lazy_prompt_versions` and are part of the prompts hash only with `lazy`. The CLI takes `--words eager|lazy`.
+
+```
+upload -> ingest -> profile -> number sentences -> [segmenter (Decision) | names (Haiku, per chunk)]
+       -> candidates (code) -> label (Decision, one call per context) -> placeholders (code)
+       -> merge characters -> storylines (Haiku names from evidence, Decision assigns by text) -> trailer
+```
+
+1. **Names** (`backend/pipeline/lazy.py`, `names_v1`): one Haiku call per chunk (`hybrid_chunk_tokens`, plain text without sentence IDs) returns only `{name, aliases_seen, type}` per person. It starts as soon as the sentences are numbered, at the same time as the segmenter. A failed chunk is a warning, never a failed run.
+2. **No describe step.** A context's candidate characters are the names whose name or alias appears in its own text (whole-word match; capitalized names case-sensitive, descriptions like "the creature" in any case; nested contexts' sentences excluded), at most 20, most often named first. A narrator found in an overlapping chunk is a candidate whenever the context says "I", "me" or "my". Decision decides presence, role and emotion as in 3.1, and with `decision_segment_v5` also "who tells this passage" among the narrator candidates (plus `other`); the answer is the segment's `narrator`, which frames need. Character descriptions (`describe_characters`) are not written.
+3. **Placeholders** after labelling: `title` = the first 8 words of the evidence sentence (ellipsis if cut), `summary` = "", `reader_feeling.why` = a plain default, `location` = null, `storyline_hint` = "", and `words_pending: true`. Frames keep their code titles ("Victor's tale"). The character merge reads evidence sentences instead of summaries.
+4. **Storylines**: Haiku names 3 to 12 threads (`storylines_names_v2`) from one line per context with its evidence sentence and on-scene people (no summaries). Decision assigns each context in its own call (`decision_storyline_v3`) whose input is the threads plus that context's own text; a failed call takes its neighbour's answer. Rules as in 3.1.
+5. **Trailer**: selection stays in code. Sonnet (`trailer_v3`) gets only the selected contexts' text, at most 300 words each and cut at a sentence end, plus their labels and quotes; no other context text. The spoiler guard and the script check (`decision_trailer_v3`) read the same texts instead of titles and summaries.
+6. **On demand** (`backend/pipeline/words.py`, `segment_words_v1`): `GET /books/{id}/segments/{segment_id}/words` makes one Haiku call with the context's own text (up to 2,500 words) and labels, writes `title`, one-sentence `summary` and reader `why`, saves them into the cached book.json (`words_pending: false`) and returns them; the next request reads the cache. On-demand calls and cost are counted in `stats.words_on_demand_calls` and `words_on_demand_cost_usd`, not in the run's cost. The API serves the books of the `words` mode in `config.yaml`, as with `engine` and `segmenter`.
+
 Rules for Decision questions: questions cannot see each other and the model never sees the question keys, so every question text is self-contained (it names the segment or character). A choice always spreads probability over its options, so every choice either has a catch-all option (`other`) or is marked exhaustive in the prompt file.
 
 ## 4. Models and config
@@ -244,6 +261,9 @@ With engine `gemini_hybrid`:
 - Extraction (`extract_v4`) returns only the generative fields of the segment above; the labels (`narrative_mode`, `kind`, `time_frame`, `emotional_level`, `reader_feeling`, character `presence` / `role` / `emotion`, `evidence_quote`) are filled in by the label stage. The final `book.json` has the same segment shape for both engines.
 - Each segment may carry an optional `decision` object with the top probabilities of its labels (for evaluation; the frontend ignores it). Segment `confidence` is set from them.
 - `stats` also has `decision_calls`, `fallbacks` and `storyline_stretches` (separate stretches per storyline). `versions` also has `engine`.
+- `stats.timeline`: stage -> `[start, end]` in seconds from the start of the run, background work (names, "why") included.
+
+With words `lazy` (section 3.3), each segment has `words_pending: true` until its words are written on demand: `title` is then an evidence snippet (at most 8 words) and `summary`, `reader_feeling.why`, `location` and `storyline_hint` are placeholders. Character `description` is empty. `stats` adds `words_on_demand_calls` and `words_on_demand_cost_usd`. The rest of book.json has the same shape as with `eager`.
 
 ### Decision question and result (`backend/schemas.py`)
 
@@ -277,6 +297,7 @@ Checks in code: 6 to 10 shots, 70 to 80 words of voiceover in total, shots cover
 | `GET /books/{id}/text?from=&to=` | Sentences for a range plus one paragraph of context each side |
 | `PUT /books/{id}/profile` | Override the profile and re-run from extraction |
 | `POST /books/{id}/trailer` | Regenerate the trailer only |
+| `GET /books/{id}/segments/{segment_id}/words` | `{segment_id, title, summary, why, pending, cached, seconds, cost_usd}`. Words `lazy`: the first request writes them (one Haiku call) and saves them into the cache; otherwise they come from the cache |
 | `GET /books` | List cached books (for the demo picker) |
 
 Background tasks with an in-memory job table. CORS for the Vite dev server.
@@ -290,6 +311,8 @@ One page:
 4. **Context panel** (right side): title, kind, narrative mode, time frame, location; emotional level (intensity bar, valence, dominant emotion); characters with presence badges and their own emotion; reader feeling with the "why"; evidence quote; the original text with the segment's sentences highlighted; links to parent and nested segments; previous / next.
 5. **Trailer view** (bottom): logline and shot cards with timecodes, voiceover, visual, music, video prompt; click a shot to open its source segment.
 6. Legend: the 12 emotion colors.
+
+With words `lazy`, the context panel calls `GET /books/{id}/segments/{segment_id}/words` when a context with `words_pending` is opened, shows the evidence snippet as the title and a small loading state for the summary and the "why" until they arrive, and keeps the answer for the session. Other views keep the snippet titles.
 
 Labels follow the profile table in 2.6. Empty and error states: DRM error, unsupported file, failed chunks shown as gaps.
 

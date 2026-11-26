@@ -24,6 +24,7 @@ class Models(BaseModel):
 
 Engine = Literal["claude", "gemini_hybrid"]
 Segmenter = Literal["haiku", "decision"]
+Words = Literal["eager", "lazy"]
 
 
 class DPProfile(BaseModel):
@@ -84,6 +85,11 @@ class Config(BaseModel):
     decision: DecisionConfig = DecisionConfig()
     # Extra or overriding prompt versions that apply only with engine gemini_hybrid.
     hybrid_prompt_versions: dict[str, str] = {}
+    # When context words (title, summary, reader "why") are written: eager = in the
+    # main run (B2 describe step); lazy = on demand when a user opens a context.
+    # Lazy applies only with engine gemini_hybrid and segmenter decision.
+    words: Words = "eager"
+    lazy_prompt_versions: dict[str, str] = {}  # extra prompts and overrides, used and hashed only with words lazy
 
 
 @lru_cache
@@ -94,6 +100,7 @@ def load_config() -> Config:
 
 _engine_override: contextvars.ContextVar[Engine | None] = contextvars.ContextVar("engine", default=None)
 _segmenter_override: contextvars.ContextVar[Segmenter | None] = contextvars.ContextVar("segmenter", default=None)
+_words_override: contextvars.ContextVar[Words | None] = contextvars.ContextVar("words", default=None)
 
 
 def active_engine() -> Engine:
@@ -106,6 +113,24 @@ def active_segmenter() -> Segmenter:
     if active_engine() != "gemini_hybrid":
         return "haiku"
     return _segmenter_override.get() or load_config().segmenter
+
+
+def active_words() -> Words:
+    """When context words are written. Always `eager` unless engine
+    gemini_hybrid with segmenter decision (the lazy main run needs the
+    segmenter's fixed contexts)."""
+    if active_segmenter() != "decision":
+        return "eager"
+    return _words_override.get() or load_config().words
+
+
+@contextmanager
+def use_words(words: Words | None) -> Iterator[None]:
+    token = _words_override.set(words)
+    try:
+        yield
+    finally:
+        _words_override.reset(token)
 
 
 @contextmanager
@@ -146,6 +171,8 @@ def active_prompt_versions(engine: Engine | None = None) -> dict[str, str]:
     versions = {**cfg.prompt_versions, **cfg.hybrid_prompt_versions}
     if active_segmenter() == "decision":
         versions.update(cfg.segmenter_settings.prompt_versions)
+    if active_words() == "lazy":
+        versions.update(cfg.lazy_prompt_versions)
     return versions
 
 
@@ -164,6 +191,8 @@ def prompts_hash(versions: dict[str, str] | None = None, engine: Engine | None =
         joined = "engine=gemini_hybrid;" + joined
         if active_segmenter() == "decision":  # segmenter haiku keeps the Phase A hash
             joined = "segmenter=decision;" + joined
+            if active_words() == "lazy":  # words eager keeps the Phase B hash
+                joined = "words=lazy;" + joined
     return hashlib.sha256(joined.encode()).hexdigest()[:8]
 
 

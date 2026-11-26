@@ -3,7 +3,7 @@ import { api, errorMessage } from "../api";
 import { emotionLabel, emotionTint } from "../emotions";
 import { capitalize, count, displayName, listName, frameTitle, intensityWord, moodWord, shortChapter, type ProfileLabels } from "../labels";
 import { neighbours, type BookModel } from "../model";
-import type { Segment, SegmentCharacter, TextSentence } from "../types";
+import type { Segment, SegmentCharacter, SegmentWords, TextSentence } from "../types";
 import { EmotionChip, EmotionDot, EmptyState, ErrorState, InfoTip, Label, Skeleton } from "./ui";
 
 interface Props {
@@ -204,9 +204,40 @@ function FrameView({ model, segment, labels, onSelect }: { model: BookModel; seg
 
 // ---------- one scene ----------
 
+// Words lazy: title, summary and "why" are written on the first open, then kept here for the session.
+const wordsCache = new Map<string, SegmentWords>();
+
+function useSegmentWords(bookId: string, segment: Segment): { words: SegmentWords | null; loading: boolean; failed: boolean } {
+  const key = `${bookId}:${segment.id}`;
+  const [state, setState] = useState<{ key: string; words: SegmentWords | null; failed: boolean }>({ key, words: wordsCache.get(key) ?? null, failed: false });
+  useEffect(() => {
+    if (!segment.words_pending || wordsCache.has(key)) {
+      setState({ key, words: wordsCache.get(key) ?? null, failed: false });
+      return;
+    }
+    let live = true;
+    setState({ key, words: null, failed: false });
+    api
+      .words(bookId, segment.id)
+      .then((w) => {
+        wordsCache.set(key, w);
+        if (live) setState({ key, words: w, failed: false });
+      })
+      .catch(() => live && setState({ key, words: null, failed: true }));
+    return () => {
+      live = false;
+    };
+  }, [bookId, segment.id, segment.words_pending, key]);
+  const current = state.key === key ? state : { words: wordsCache.get(key) ?? null, failed: false };
+  return { words: current.words, loading: Boolean(segment.words_pending) && !current.words && !current.failed, failed: current.failed };
+}
+
 function SceneView({ model, bookId, segment, labels }: { model: BookModel; bookId: string; segment: Segment; labels: ProfileLabels }) {
   const level = segment.emotional_level;
-  const feeling = segment.reader_feeling;
+  const { words, loading, failed } = useSegmentWords(bookId, segment);
+  const title = words?.title ?? segment.title;
+  const summary = words?.summary ?? segment.summary;
+  const feeling = words ? { ...segment.reader_feeling, why: words.why } : segment.reader_feeling;
   const present = segment.characters.filter((c) => c.presence === "on_scene");
   const elsewhere = segment.characters.filter((c) => c.presence !== "on_scene");
   const nameOf = (c: SegmentCharacter) => listName(model.characters.get(c.id)?.name ?? c.name);
@@ -214,8 +245,16 @@ function SceneView({ model, bookId, segment, labels }: { model: BookModel; bookI
 
   return (
     <>
-      <h2 className="font-serif text-[22px] leading-tight text-ink">{segment.title}</h2>
-      <p className="mt-2 text-sm leading-relaxed text-ink2">{segment.summary}</p>
+      <h2 className="font-serif text-[22px] leading-tight text-ink">{title}</h2>
+      {loading ? (
+        <div className="mt-2 space-y-1.5" aria-label="Writing the summary">
+          <Skeleton className="h-3.5 w-full" />
+          <Skeleton className="h-3.5 w-2/3" />
+        </div>
+      ) : (
+        summary && <p className="mt-2 text-sm leading-relaxed text-ink2">{summary}</p>
+      )}
+      {failed && <p className="mt-2 text-xs text-muted">The summary could not be written right now.</p>}
 
       <Section title={labels.people} info={`Who is physically there, and what each of them feels. Coloured dot = their own emotion.`}>
         {present.length === 0 ? (
@@ -246,7 +285,7 @@ function SceneView({ model, bookId, segment, labels }: { model: BookModel; bookI
             </>
           )}
         </div>
-        <p className="mt-2.5 text-sm leading-relaxed text-ink">{feeling.why}</p>
+        {loading ? <Skeleton className="mt-2.5 h-3.5 w-4/5" /> : <p className="mt-2.5 text-sm leading-relaxed text-ink">{feeling.why}</p>}
       </Section>
 
       <Section title="Emotional level" info="Emotional intensity: how strongly charged this part is, from calm to very strong. Mood: how dark or bright it feels.">

@@ -320,6 +320,9 @@ class Segment(BaseModel):
     continues_previous: bool = False  # still unjoined: the previous chunk failed or did not match
     joined_from: list[str] = []  # chunk-crossing pieces merged into this segment
     decision: SegmentDecision | None = None  # gemini_hybrid only: label probabilities
+    # words lazy: `title` is a snippet of the evidence sentence and `summary` and
+    # `reader_feeling.why` are placeholders until GET /books/{id}/segments/{sid}/words writes them.
+    words_pending: bool = False
 
 
 class BookExtraction(BaseModel):
@@ -495,6 +498,11 @@ class BookStats(BaseModel):
     storyline_stretches: dict[str, int] = {}  # storyline id -> separate stretches in reading order
     # segmenter decision only: why the whole book went to the Haiku segmenter instead (None: it did not)
     segmenter_fallback: str | None = None
+    # gemini_hybrid: stage -> [start, end] in seconds from the start of the run, background work included
+    timeline: dict[str, list[float]] = {}
+    # words lazy: the on-demand calls made since the run (GET .../words), not part of cost_usd above
+    words_on_demand_calls: int = 0
+    words_on_demand_cost_usd: float = 0.0
 
 
 class BookVersions(BaseModel):

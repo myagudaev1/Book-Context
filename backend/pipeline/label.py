@@ -21,7 +21,7 @@ from typing import Callable, Literal, TypeVar, get_args
 from pydantic import BaseModel, Field
 
 from backend import llm
-from backend.config import claude_concurrency, decision_templates, render_prompt, threshold
+from backend.config import active_words, claude_concurrency, decision_templates, render_prompt, threshold
 from backend.pipeline.decisions import build_question
 from backend.pipeline.validate import Index
 from backend.schemas import (
@@ -185,10 +185,21 @@ def segment_questions(segment: Segment, sentences: list[Sentence], profile: Prof
             build_question(PROMPT, "role", f"c{n}_role", who=who, where=title),
             build_question(PROMPT, "character_emotion", f"c{n}_emotion", options=bare_emotions, who=who, where=title),
         ]
+    tellers = teller_options(segment)
+    if tellers:  # words lazy: no describe step names the narrator, Decision picks the teller
+        questions.append(build_question(PROMPT, "teller", "teller", options=tellers, where=title))
     options = evidence_options(sentences)
     if len(options) >= 2:  # a choice needs two options; one sentence is its own evidence
         questions.append(build_question(PROMPT, "evidence", "evidence", options=options, where=title))
     return questions
+
+
+def teller_options(segment: Segment) -> dict[str, str]:
+    """Words lazy only: the candidates of type narrator as options n0, n1, ...
+    (by their index in `segment.characters`). Empty otherwise."""
+    if active_words() != "lazy":
+        return {}
+    return {f"n{n}": c.name for n, c in enumerate(segment.characters) if c.type == "narrator"}
 
 
 # ---------- answers -> labels ----------
@@ -231,6 +242,10 @@ def apply_answers(segment: Segment, sentences: list[Sentence], answers: dict[str
                 }
             )
         )
+    narrator = segment.narrator
+    teller = answers.get("teller")
+    if teller is not None and teller.top.startswith("n") and teller.top[1:].isdigit():
+        narrator = segment.characters[int(teller.top[1:])].name
     evidence = answers.get("evidence")
     chosen = sentences[int(evidence.top) - 1].text if evidence else sentences[0].text
     decision = SegmentDecision(
@@ -252,6 +267,7 @@ def apply_answers(segment: Segment, sentences: list[Sentence], answers: dict[str
             "narrative_mode": answers["narrative_mode"].top,
             "kind": answers["kind"].top,
             "time_frame": answers["time_frame"].top,
+            "narrator": narrator,
             "characters": characters,
             "emotional_level": EmotionalLevel(
                 intensity=min(10, max(1, round(intensity.score) + 1)),

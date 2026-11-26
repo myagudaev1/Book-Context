@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from backend import llm
-from backend.config import active_engine, render_prompt, threshold
+from backend.config import active_engine, active_words, render_prompt, threshold
 from backend.pipeline.decisions import build_question
 from backend.schemas import (
     Character,
@@ -398,7 +398,9 @@ def _on_scene_segments(segments: list[Segment]) -> dict[str, set[str]]:
 
 
 def _merge_input(entries: dict[str, dict], segments: list[Segment]) -> str:
-    summary = {s.id: s.summary for s in segments}
+    # Words lazy writes no summaries in the main run: the evidence sentence stands in.
+    lazy = active_words() == "lazy"
+    summary = {s.id: s.evidence_quote if lazy else s.summary for s in segments}
     lines = ["Names found in the book, one entry per line:"]
     for entry in entries.values():
         aliases = ", ".join(list(entry["aliases"].values())[:8]) or "none"

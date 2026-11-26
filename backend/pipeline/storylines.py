@@ -19,6 +19,7 @@ Decision call fails or fewer threads survive than the book needs, the Sonnet
 path above runs instead.
 """
 
+import asyncio
 import json
 from collections import Counter
 
@@ -47,8 +48,11 @@ async def assign_storylines(
     title: str,
     profile: str,
     label: str,
+    texts: dict[str, str] | None = None,
 ) -> tuple[list[Storyline], dict[str, tuple[str, str | None]]]:
-    """Returns the storylines (ids st01, ...) and segment id -> (primary id, secondary id)."""
+    """Returns the storylines (ids st01, ...) and segment id -> (primary id, secondary id).
+    With `texts` (words lazy: segment id -> its own text) the threads are named
+    from evidence sentences and each segment is assigned by its text."""
     real = [s for s in segments if not s.synthetic]
     low, high = storyline_bounds(len(real))
     messages = render_prompt(
@@ -63,7 +67,12 @@ async def assign_storylines(
     ids = [s.id for s in real]
     if active_engine() == "gemini_hybrid":
         try:
-            names, assignments = await decide_storylines(real, characters, title, profile, label, low, high)
+            if texts is not None:
+                names, assignments = await decide_storylines_by_text(
+                    real, characters, title, profile, label, low, high, texts
+                )
+            else:
+                names, assignments = await decide_storylines(real, characters, title, profile, label, low, high)
         except llm.LLMError:
             llm.note_fallback("storylines")  # blocked, failed or too few threads: the Sonnet path below
         else:
@@ -276,6 +285,34 @@ async def decide_storylines(
     """Returns key -> (name, description) and a complete assignment, like `repair`.
     Raises LLMError when the result cannot satisfy the rules."""
     lines = segments_text(real, characters)
+    names = await name_threads(lines, title, profile, label, low, high)
+    options = thread_options(names)
+    threads = "\n".join(f"{key}: {text}" for key, text in options.items())
+    shared = f"Book title: {title}\n\nThreads of this book:\n{threads}\n\nSegments, one JSON object per line:\n{lines}"
+    questions = [
+        build_question(
+            "decision_storyline", "thread", f"s{n}", options=options,
+            segment=s.id, position=str(round(s.position_start, 3)),  # the `pos` of the segment's line
+        )
+        for n, s in enumerate(real)
+    ]
+    answers = (await llm.decide("storylines", shared, questions)).answers
+    ranked = {s.id: answers[f"s{n}"] for n, s in enumerate(real)}
+    names, assigned = enforce_rules(names, ranked, [s.id for s in real])
+    if len(names) < low:
+        raise llm.LLMError(f"storylines: only {len(names)} threads survive, {low} needed")
+    return names, assigned
+
+
+def thread_options(names: dict[str, tuple[str, str]]) -> dict[str, str]:
+    return {key: f"{name}: {description}".rstrip(": ") for key, (name, description) in names.items()}
+
+
+async def name_threads(
+    lines: str, title: str, profile: str, label: str, low: int, high: int
+) -> dict[str, tuple[str, str]]:
+    """One Haiku call (`storylines_names`) names the threads: key T1.. -> (name,
+    description). One retry when too few; raises LLMError if still too few."""
     messages = render_prompt(
         "storylines_names", title=title, profile=profile, label=label, low=str(low), high=str(high), segments=lines
     )
@@ -294,19 +331,73 @@ async def decide_storylines(
     drafts = reply.storylines[:high]
     if len(drafts) < low:
         raise llm.LLMError(f"storylines: only {len(drafts)} threads named, {low} needed")
-    names = {f"T{n}": (d.name, d.description) for n, d in enumerate(drafts, start=1)}
-    options = {key: f"{name}: {description}".rstrip(": ") for key, (name, description) in names.items()}
-    threads = "\n".join(f"{key}: {text}" for key, text in options.items())
-    shared = f"Book title: {title}\n\nThreads of this book:\n{threads}\n\nSegments, one JSON object per line:\n{lines}"
-    questions = [
-        build_question(
-            "decision_storyline", "thread", f"s{n}", options=options,
-            segment=s.id, position=str(round(s.position_start, 3)),  # the `pos` of the segment's line
+    return {f"T{n}": (d.name, d.description) for n, d in enumerate(drafts, start=1)}
+
+
+# ---------- words lazy: threads from evidence sentences, assignment by text ----------
+
+
+def evidence_text(segments: list[Segment], characters: list[Character]) -> str:
+    """One JSON line per segment for naming threads without summaries: its
+    evidence sentence and the people physically present."""
+    name_of = {c.id: c.name for c in characters}
+    rows = []
+    for s in segments:
+        present = [name_of.get(getattr(c, "id", None), c.name) for c in s.characters if c.presence == "on_scene"]
+        rows.append(
+            {
+                "id": s.id,
+                "pos": round(s.position_start, 3),
+                "in": s.parent_id,
+                "kind": s.kind,
+                "mode": s.narrative_mode,
+                "sentence": s.evidence_quote,
+                "on_scene": list(dict.fromkeys(present))[:CHARACTERS_SHOWN],
+            }
         )
-        for n, s in enumerate(real)
-    ]
-    answers = (await llm.decide("storylines", shared, questions)).answers
-    ranked = {s.id: answers[f"s{n}"] for n, s in enumerate(real)}
+    return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+
+async def decide_storylines_by_text(
+    real: list[Segment],
+    characters: list[Character],
+    title: str,
+    profile: str,
+    label: str,
+    low: int,
+    high: int,
+    texts: dict[str, str],
+) -> tuple[dict[str, tuple[str, str]], Assignments]:
+    """Haiku names the threads from evidence sentences and on-scene people;
+    one Decision call per segment with the threads and that segment's own text
+    as input assigns it. A segment whose call fails takes the answer of the
+    segment before it (else after it); all failing raises LLMError."""
+    names = await name_threads(evidence_text(real, characters), title, profile, label, low, high)
+    options = thread_options(names)
+    threads = "\n".join(f"{key}: {text}" for key, text in options.items())
+
+    async def one(s: Segment) -> DecisionAnswer | None:
+        position = str(round(s.position_start, 3))
+        shared = (
+            f"Book title: {title}\n\nThreads of this book:\n{threads}\n\n"
+            f"The passage of segment {s.id} (at position {position} of the book):\n{texts.get(s.id, '')}"
+        )
+        question = build_question("decision_storyline", "thread", "s", options=options, segment=s.id, position=position)
+        try:
+            return (await llm.decide("storylines", shared, [question])).answers["s"]
+        except llm.LLMError:
+            llm.note_fallback("storylines")
+            return None
+
+    answers = await asyncio.gather(*(one(s) for s in real))
+    if not any(answers):
+        raise llm.LLMError("storylines: every assignment call failed")
+    filled: list[DecisionAnswer] = []
+    for n, answer in enumerate(answers):
+        if answer is None:
+            answer = filled[-1] if filled else next(a for a in answers[n + 1 :] if a is not None)
+        filled.append(answer)
+    ranked = {s.id: answer for s, answer in zip(real, filled)}
     names, assigned = enforce_rules(names, ranked, [s.id for s in real])
     if len(names) < low:
         raise llm.LLMError(f"storylines: only {len(names)} threads survive, {low} needed")

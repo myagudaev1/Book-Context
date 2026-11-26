@@ -18,7 +18,7 @@ probability it asked for; it prints counts, cost and time, never book text.
 starts; `label-import` reads the marks into reports/labels/<book>.json.
 
 `ingest`, `extract`, `run`, `revalidate` and `stats` take `--engine claude|gemini_hybrid`
-to override `engine` from config.yaml; `run --no-cache` analyses again (hybrid
+to override `engine` from config.yaml (and `--segmenter`, `--words eager|lazy` likewise); `run --no-cache` analyses again (hybrid
 only: the claude cache holds the demo results). `compare` reads the cached
 results of both engines for each book and writes reports/engine_comparison.md.
 
@@ -56,7 +56,7 @@ from backend.ingest import IngestError, ingest_file
 from backend.pipeline.chunk import make_chunks
 from backend.pipeline.extract import extract_chunks
 from backend.pipeline.profile import detect_profile
-from backend.config import active_engine, prompts_hash, use_engine, use_segmenter
+from backend.config import active_engine, prompts_hash, use_engine, use_segmenter, use_words
 from backend.ingest.cleanup import clean_title
 from backend.ingest.txt import filename_words, title_from_filename
 from backend.pipeline.run import (
@@ -116,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     for command in (ingest, extract, run, revalidate, stats):
         command.add_argument(
+            "--words", choices=["eager", "lazy"], default=None,
+            help="override `words` from config.yaml (engine gemini_hybrid with segmenter decision only)",
+        )
+    for command in (ingest, extract, run, revalidate, stats):
+        command.add_argument(
             "--engine", choices=["claude", "gemini_hybrid"], default=None,
             help="override `engine` from config.yaml for this run",
         )
@@ -124,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     segmenter = getattr(args, "segmenter", None)
     if args.command == "segment":
         engine, segmenter = "gemini_hybrid", "decision"
-    with use_engine(engine), use_segmenter(segmenter):
+    with use_engine(engine), use_segmenter(segmenter), use_words(getattr(args, "words", None)):
         return _dispatch(args)
 
 
@@ -578,6 +583,8 @@ def print_book(book: Book, wall_seconds: float) -> None:
     stages += "".join(f"; {name} {secs:.0f}s in the background" for name, secs in stats.background_seconds.items())
     print(f"time:         {sum(stats.seconds_by_stage.values()):.0f}s pipeline ({stages}); "
           f"this command {wall_seconds:.0f}s")
+    if stats.timeline:
+        print("timeline:     " + ", ".join(f"{name} {a:.1f}-{b:.1f}s" for name, (a, b) in stats.timeline.items()))
 
     print(f"\nStorylines ({len(book.storylines)}):")
     for st in book.storylines:

@@ -44,6 +44,15 @@ export interface Segment {
   confidence: number;
   storyline_id: string | null;
   secondary_storyline_id: string | null;
+  /** Words lazy: title is an evidence snippet and summary and "why" are placeholders until fetched. */
+  words_pending?: boolean;
+}
+
+export interface SegmentWords {
+  segment_id: string;
+  title: string;
+  summary: string;
+  why: string;
 }
 
 export interface Character {

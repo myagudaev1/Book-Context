@@ -225,11 +225,15 @@ async def make_trailer(
     characters: list[Character],
     storylines: list[Storyline],
     segments: list[BookSegment],
+    texts: dict[str, str] | None = None,
 ) -> Trailer:
+    """`texts` (words lazy: segment id -> its text, at most 300 words, cut at a
+    sentence end) replaces titles and summaries everywhere: the writer and the
+    guards then see the selected segments' own text and nothing else of the book."""
     hybrid = active_engine() == "gemini_hybrid"
     fiction = profile.profile in FICTION_PROFILES
     if hybrid and fiction:
-        picks = await select_without_spoilers(profile.profile, segments, characters, storylines)
+        picks = await select_without_spoilers(profile.profile, segments, characters, storylines, texts)
     else:
         picks = select_segments(profile.profile, segments, characters, storylines)
     selected = [s.id for s, _ in picks]
@@ -239,7 +243,7 @@ async def make_trailer(
     async def check(candidate: TrailerScript) -> list[str]:
         found = trailer_problems(candidate, selected, author_known=bool(meta.author))
         if hybrid:
-            found += await script_guard_problems(candidate, by_id, fiction)
+            found += await script_guard_problems(candidate, by_id, fiction, texts)
         return found
 
     messages = render_prompt(
@@ -252,7 +256,7 @@ async def make_trailer(
         storylines="\n".join(
             f"- {st.name} ({len(st.segment_ids)} segments): {st.description}" for st in storylines
         ),
-        segments=_picks_text(picks, characters),
+        segments=_picks_text(picks, characters, texts),
     )
     script = await llm.call("trailer", "strong", messages, TrailerScript)
     problems = await check(script)
@@ -347,18 +351,22 @@ def _characters_text(characters: list[Character]) -> str:
     return "\n".join(f"- {c.name} ({c.type}): {c.description}".rstrip(": ") for c in top)
 
 
-def _picks_text(picks: list[Pick], characters: list[Character]) -> str:
+def _picks_text(picks: list[Pick], characters: list[Character], texts: dict[str, str] | None = None) -> str:
     name_of = {c.id: c.name for c in characters}
     rows = []
     for segment, role in picks:
         level = segment.emotional_level
+        words = (
+            {"text": texts.get(segment.id, "")}
+            if texts is not None
+            else {"title": segment.title, "summary": segment.summary}
+        )
         rows.append(
             {
                 "id": segment.id,
                 "role": role,
                 "position": round(segment.position_start, 2),
-                "title": segment.title,
-                "summary": segment.summary,
+                **words,
                 "kind": segment.kind,
                 "location": segment.location,
                 "people_on_scene": [
@@ -381,7 +389,11 @@ MIN_PICKS = 4  # never let the spoiler guard shrink the selection below this
 
 
 async def select_without_spoilers(
-    profile: str, segments: list[BookSegment], characters: list[Character], storylines: list[Storyline]
+    profile: str,
+    segments: list[BookSegment],
+    characters: list[Character],
+    storylines: list[Storyline],
+    texts: dict[str, str] | None = None,
 ) -> list[Pick]:
     """Selection, then one Decision call over the candidates: those that reveal
     a twist, a death or the ending are excluded and the selection logic runs
@@ -396,7 +408,9 @@ async def select_without_spoilers(
             break
         shared = "Candidate passages for a book trailer, one JSON object per line:\n" + "\n".join(
             json.dumps(
-                {"id": s.id, "position": _percent(s), "title": s.title, "summary": s.summary, "quote": s.evidence_quote},
+                {"id": s.id, "position": _percent(s), "text": texts.get(s.id, ""), "quote": s.evidence_quote}
+                if texts is not None
+                else {"id": s.id, "position": _percent(s), "title": s.title, "summary": s.summary, "quote": s.evidence_quote},
                 ensure_ascii=False,
             )
             for s in unchecked
@@ -438,23 +452,37 @@ def script_text(script: TrailerScript) -> str:
 
 
 async def script_guard_problems(
-    script: TrailerScript, selected: dict[str, BookSegment], fiction: bool
+    script: TrailerScript, selected: dict[str, BookSegment], fiction: bool, texts: dict[str, str] | None = None
 ) -> list[str]:
     """One Decision call on the written script. Returns problems in the
-    wording the regeneration prompt uses; none if the guard cannot run."""
+    wording the regeneration prompt uses; none if the guard cannot run.
+    With `texts` the cited passages' text follows the script in the input
+    and each shot is compared with it (not with a summary)."""
     questions = []
+    cited: list[str] = []
     if fiction:
         questions.append(build_question("decision_trailer", "reveals_ending", "ending"))
     for n, shot in enumerate(script.shots, start=1):
         source = selected.get(shot.source_segment_id or "")
-        if source is not None:
+        if source is None:
+            continue
+        if texts is not None:
+            questions.append(build_question("decision_trailer", "shot_matches", f"shot{n}", shot=str(n), segment=source.id))
+            if source.id not in cited:
+                cited.append(source.id)
+        else:
             questions.append(
                 build_question("decision_trailer", "shot_matches", f"shot{n}", shot=str(n), summary=source.summary)
             )
     if not questions:
         return []
+    shared = script_text(script)
+    if cited:
+        shared += "\n\nThe passages the shots cite:\n" + "\n".join(
+            f"Passage {sid}: {(texts or {}).get(sid, '')}" for sid in cited
+        )
     try:
-        answers = (await llm.decide("trailer_check", script_text(script), questions)).answers
+        answers = (await llm.decide("trailer_check", shared, questions)).answers
     except llm.LLMError:
         llm.note_fallback("trailer_check")
         return []
@@ -467,6 +495,6 @@ async def script_guard_problems(
         if answer is not None and answer.p_yes < 0.5:
             problems.append(
                 f"Shot {n}'s visual does not match its source segment {shot.source_segment_id}; "
-                "show what that segment's summary describes."
+                + ("show what that segment's text describes." if texts is not None else "show what that segment's summary describes.")
             )
     return problems

@@ -32,6 +32,7 @@ from backend.config import ROOT, prompts_hash
 from backend.ingest import READERS, DRMError, IngestError, UnsupportedFileError
 from backend.llm import LLMError
 from backend.pipeline import run as pipeline
+from backend.pipeline import words as context_words
 from backend.schemas import Book, ProfileName
 
 UPLOAD_DIR = ROOT / "backend" / "uploads"
@@ -334,6 +335,24 @@ def _sentences(path: str, mtime_ns: int) -> tuple[dict, dict[str, int], list[str
     order = {sid: i for i, sid in enumerate(sentences)}
     paragraphs = list(dict.fromkeys(_paragraph(sid) for sid in sentences))
     return sentences, order, paragraphs
+
+
+@app.get("/books/{book_id}/segments/{segment_id}/words")
+async def get_segment_words(book_id: str, segment_id: str) -> dict:
+    """Title, one-sentence summary and reader "why" of one context. Books
+    analysed with words lazy get them written on the first request (one Haiku
+    call, then saved into the cache); every other request reads the cache."""
+    _cached_or_404(book_id)
+    if not re.fullmatch(r"[\w-]{1,40}", segment_id):
+        raise ApiError(404, "segment_not_found", "No context with this id.")
+    try:
+        return {"book_id": book_id, **await context_words.segment_words(book_id, segment_id)}
+    except context_words.SegmentNotFound as err:
+        raise ApiError(404, "segment_not_found", "No context with this id.") from err
+    except LLMError as err:
+        raise ApiError(502, "llm_error", f"The model call failed: {str(err)[:200]}") from err
+    except pipeline.PipelineError as err:
+        raise ApiError(404, "book_not_found", str(err)) from err
 
 
 class ProfileChange(BaseModel):
